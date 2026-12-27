@@ -23,7 +23,8 @@ jobs:
       - name: Build release & run loopback carrier + client proxy matrix
         run: |
           set -euo pipefail
-          cargo build --release -p reidns-server -p reidns-bench -p reidns-client --bin reidns-client
+          cargo build --release -p reidns-server -p reidns-bench
+          cargo build --release -p reidns-client --bin reidns-client
           TMP=$(mktemp -d)
           ./target/release/reidns-server init --domain t.reidns.local --listen 127.0.0.1:15353 --config "$TMP/server.toml" --key "$TMP/server.key" --ipv4 127.0.0.1
           sed -i 's/allow_private_targets = false/allow_private_targets = true/' "$TMP/server.toml"
