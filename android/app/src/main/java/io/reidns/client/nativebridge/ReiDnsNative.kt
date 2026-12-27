@@ -36,6 +36,7 @@ object ReiDnsNative {
         concurrency: Int
     ): String
     external fun nativeCancelProbe()
+    external fun nativeGetProbeProgressJson(): String
     external fun nativeParseUriJson(uri: String): String
     external fun nativeBuildUri(inputJson: String): String
     external fun nativeOnNetworkChanged()

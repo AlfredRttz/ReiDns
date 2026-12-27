@@ -2,7 +2,11 @@ package io.reidns.client.ui.screens
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.provider.OpenableColumns
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -27,8 +31,11 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
@@ -40,6 +47,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -52,28 +61,44 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.reidns.client.model.ALL_CARRIERS
+import io.reidns.client.model.AppSettings
+import io.reidns.client.model.PoolMode
+import io.reidns.client.model.ProbeProgress
 import io.reidns.client.model.ProbeResult
 import io.reidns.client.ui.components.BentoCard
+import io.reidns.client.ui.components.SegmentedModeSwitch
 import io.reidns.client.ui.components.SignalBadge
 import io.reidns.client.ui.theme.SignalColors
 
+private enum class ResultFilter(val label: String) {
+    ALL("ALL"), VERIFIED("VERIFIED"), ALIVE("ALIVE"), FAIL("FAIL")
+}
+
 @Composable
 fun ResolversScreen(
+    settings: AppSettings,
     activeResolvers: List<String>,
     candidateResolvers: List<String>,
+    candidateSourceName: String,
     selectedCarriers: Set<String>,
     probeResults: List<ProbeResult>,
+    probeProgress: ProbeProgress,
     probing: Boolean,
     probeError: String?,
     onToggleCarrier: (String) -> Unit,
     onToggleActiveResolver: (String) -> Unit,
     onUseTopResolvers: (List<String>, Boolean) -> Unit,
-    onAddCandidates: (String) -> Unit,
+    onApplyVerifiedAndConnect: (List<ProbeResult>) -> Int,
+    onImportFile: (String, String, Boolean) -> Result<Int>,
+    onAddCandidates: (String, String?) -> Int,
     onRemoveCandidate: (String) -> Unit,
     onResetCandidates: () -> Unit,
+    onPoolModeChange: (PoolMode) -> Unit,
+    onAutoDiscoverChange: (Boolean) -> Unit,
     onClearResults: () -> Unit,
     onStartProbe: () -> Unit,
     onCancelProbe: () -> Unit
@@ -81,15 +106,52 @@ fun ResolversScreen(
     val ctx = LocalContext.current
     var showAddDialog by remember { mutableStateOf(false) }
     var sortByCarriers by remember { mutableStateOf(false) }
+    var resultFilter by remember { mutableStateOf(ResultFilter.ALL) }
     var expandedResolver by remember { mutableStateOf<String?>(null) }
 
-    val sortedResults = remember(probeResults, sortByCarriers) {
-        if (!sortByCarriers) {
-            probeResults.sortedWith(compareBy({ !it.reachable }, { if (it.reachable) it.bestRttMs else Int.MAX_VALUE }))
-        } else {
-            probeResults.sortedWith(compareBy({ !it.reachable }, { -it.workingCarriers.size }, { if (it.reachable) it.bestRttMs else Int.MAX_VALUE }))
+    val filePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            var displayName = "resolvers.txt"
+            ctx.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) displayName = c.getString(idx) ?: displayName
+                }
+            }
+            val text = ctx.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            displayName to text
+        }.onSuccess { (name, text) ->
+            onImportFile(text, name, true)
+                .onSuccess { cnt ->
+                    Toast.makeText(ctx, "Loaded $cnt resolvers from $name", Toast.LENGTH_LONG).show()
+                }
+                .onFailure {
+                    Toast.makeText(ctx, it.message ?: "Invalid file", Toast.LENGTH_LONG).show()
+                }
+        }.onFailure {
+            Toast.makeText(ctx, "Failed to read file: ${it.message}", Toast.LENGTH_LONG).show()
         }
     }
+
+    val filteredSortedResults = remember(probeResults, sortByCarriers, resultFilter) {
+        val filtered = when (resultFilter) {
+            ResultFilter.ALL -> probeResults
+            ResultFilter.VERIFIED -> probeResults.filter { it.verified }
+            ResultFilter.ALIVE -> probeResults.filter { it.reachable }
+            ResultFilter.FAIL -> probeResults.filter { !it.reachable }
+        }
+        if (!sortByCarriers) {
+            filtered.sortedWith(compareBy({ !it.verified }, { !it.reachable }, { if (it.reachable) it.bestRttMs else Int.MAX_VALUE }))
+        } else {
+            filtered.sortedWith(compareBy({ !it.verified }, { !it.reachable }, { -it.workingCarriers.size }, { if (it.reachable) it.bestRttMs else Int.MAX_VALUE }))
+        }
+    }
+
+    val verifiedCount = remember(probeResults) { probeResults.count { it.verified } }
+    val aliveCount = remember(probeResults) { probeResults.count { it.reachable } }
 
     Column(
         modifier = Modifier
@@ -101,47 +163,111 @@ fun ResolversScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Resolver Lab", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(
-                    onClick = { showAddDialog = true },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SignalColors.BorderBright)
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("List", fontSize = 12.sp)
-                }
-                Button(
-                    onClick = { if (probing) onCancelProbe() else onStartProbe() },
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (probing) SignalColors.Coral else SignalColors.Mint,
-                        contentColor = SignalColors.Void
-                    )
-                ) {
-                    Icon(
-                        if (probing) Icons.Rounded.Stop else Icons.Rounded.Radar,
-                        contentDescription = null,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text(if (probing) "Stop" else "Scan", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                }
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Resolver Lab", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
+                Text(
+                    text = "$candidateSourceName · ${candidateResolvers.size} IPs",
+                    color = SignalColors.TextSecondary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Button(
+                onClick = { if (probing) onCancelProbe() else onStartProbe() },
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (probing) SignalColors.Coral else SignalColors.Mint,
+                    contentColor = SignalColors.Void
+                )
+            ) {
+                Icon(
+                    if (probing) Icons.Rounded.Stop else Icons.Rounded.Radar,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(if (probing) "Stop" else "Scan", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
         }
 
         Spacer(Modifier.height(8.dp))
 
-        Text(
-            text = "ACTIVE (${activeResolvers.size}): ${activeResolvers.joinToString(", ")}",
-            color = SignalColors.Mint,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace
-        )
+        // Import File + Paste List + Defaults Action Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            OutlinedButton(
+                onClick = { filePicker.launch(arrayOf("text/*", "*/*")) },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, SignalColors.Mint.copy(alpha = 0.55f))
+            ) {
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Mint)
+                Spacer(Modifier.width(5.dp))
+                Text("Import File", color = SignalColors.Mint, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedButton(
+                onClick = { showAddDialog = true },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, SignalColors.BorderBright)
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Paste", fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = onResetCandidates,
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, SignalColors.Border)
+            ) {
+                Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Defaults", fontSize = 12.sp)
+            }
+        }
 
         Spacer(Modifier.height(8.dp))
 
+        // Pool Mode & Auto-Discover Card
+        BentoCard(modifier = Modifier.fillMaxWidth()) {
+            SegmentedModeSwitch(
+                options = listOf(PoolMode.PINNED.id to "PINNED + FAILOVER", PoolMode.MULTI.id to "MULTI-STRIPING"),
+                selectedId = settings.poolMode.id,
+                onSelect = { id -> onPoolModeChange(if (id == PoolMode.MULTI.id) PoolMode.MULTI else PoolMode.PINNED) },
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Auto-find live on Connect", fontSize = 12.sp, color = SignalColors.TextPrimary)
+                    Text(
+                        "Uses this list + phone DNS automatically; verifies real handshake",
+                        fontSize = 10.sp,
+                        color = SignalColors.TextMuted
+                    )
+                }
+                Switch(
+                    checked = settings.autoDiscover,
+                    onCheckedChange = onAutoDiscoverChange,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = SignalColors.Void,
+                        checkedTrackColor = SignalColors.Mint
+                    )
+                )
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Carrier Selection Chips
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -158,15 +284,19 @@ fun ResolversScreen(
         }
 
         if (probing) {
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
+            val frac = if (probeProgress.total > 0) {
+                (probeProgress.done.toFloat() / probeProgress.total.toFloat()).coerceIn(0f, 1f)
+            } else 0f
             LinearProgressIndicator(
+                progress = { frac },
                 modifier = Modifier.fillMaxWidth(),
                 color = SignalColors.Mint,
                 trackColor = SignalColors.Elevated
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                "Parallel scan: ${candidateResolvers.size} resolvers × ${selectedCarriers.size} carrier(s)…",
+                "${probeProgress.done} / ${probeProgress.total.coerceAtLeast(candidateResolvers.size)} tested  ·  ${probeProgress.alive} alive  ·  ${probeProgress.verified} verified (handshake OK)",
                 color = SignalColors.TextSecondary,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace
@@ -174,12 +304,11 @@ fun ResolversScreen(
         }
 
         if (probeError != null) {
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
             Text(probeError, color = SignalColors.Coral, fontSize = 12.sp)
         }
 
-        val reachable = sortedResults.filter { it.reachable }
-        if (reachable.isNotEmpty()) {
+        if (probeResults.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier
@@ -188,27 +317,36 @@ fun ResolversScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                OutlinedButton(
-                    onClick = {
-                        val top = reachable.take(3).map { it.resolver }
-                        onUseTopResolvers(top, true)
-                        Toast.makeText(ctx, "Applied top ${top.size} resolvers", Toast.LENGTH_SHORT).show()
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SignalColors.Mint.copy(alpha = 0.55f))
-                ) {
-                    Text("Top 3 + Apply", color = SignalColors.Mint, fontSize = 11.sp)
-                }
-                OutlinedButton(
-                    onClick = {
-                        val best = listOf(reachable.first().resolver)
-                        onUseTopResolvers(best, true)
-                        Toast.makeText(ctx, "Applied ${best.first()}", Toast.LENGTH_SHORT).show()
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SignalColors.BorderBright)
-                ) {
-                    Text("Fastest", color = SignalColors.TextPrimary, fontSize = 11.sp)
+                if (aliveCount > 0) {
+                    Button(
+                        onClick = {
+                            val n = onApplyVerifiedAndConnect(probeResults)
+                            Toast.makeText(ctx, "Using $n live resolver(s) & connecting", Toast.LENGTH_SHORT).show()
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        colors = ButtonDefaults.buttonColors(containerColor = SignalColors.Mint, contentColor = SignalColors.Void)
+                    ) {
+                        Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(3.dp))
+                        Text("Use Live & Connect", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                    OutlinedButton(
+                        onClick = {
+                            val dump = probeResults.filter { it.verified }.ifEmpty { probeResults.filter { it.reachable } }
+                                .joinToString("\n") { it.resolver.removeSuffix(":53") }
+                            val share = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, dump)
+                            }
+                            ctx.startActivity(Intent.createChooser(share, "Export Alive Resolvers"))
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        border = BorderStroke(1.dp, SignalColors.BorderBright)
+                    ) {
+                        Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Export", fontSize = 11.sp)
+                    }
                 }
                 FilterChip(
                     selected = sortByCarriers,
@@ -219,32 +357,40 @@ fun ResolversScreen(
                     Text("Clear", fontSize = 11.sp, color = SignalColors.TextMuted)
                 }
             }
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                ResultFilter.entries.forEach { f ->
+                    val count = when (f) {
+                        ResultFilter.ALL -> probeResults.size
+                        ResultFilter.VERIFIED -> verifiedCount
+                        ResultFilter.ALIVE -> aliveCount
+                        ResultFilter.FAIL -> probeResults.size - aliveCount
+                    }
+                    FilterChip(
+                        selected = resultFilter == f,
+                        onClick = { resultFilter = f },
+                        label = { Text("${f.label} ($count)", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                    )
+                }
+            }
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
 
         if (probeResults.isEmpty() && !probing) {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            val preview = candidateResolvers.take(120)
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 item {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            "CANDIDATE POOL (${candidateResolvers.size})",
-                            color = SignalColors.TextMuted,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        TextButton(onClick = onResetCandidates) {
-                            Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Defaults", fontSize = 11.sp)
-                        }
-                    }
+                    Text(
+                        "ACTIVE (${activeResolvers.size}): ${activeResolvers.take(5).joinToString(", ")}${if (activeResolvers.size > 5) "…" else ""}",
+                        color = SignalColors.Mint,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
                 }
-                items(candidateResolvers, key = { it }) { ip ->
+                items(preview, key = { it }) { ip ->
                     val active = activeResolvers.any { it.removeSuffix(":53") == ip.removeSuffix(":53") }
                     BentoCard(
                         modifier = Modifier
@@ -257,11 +403,9 @@ fun ResolversScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(ip, fontFamily = FontFamily.Monospace, fontSize = 14.sp, color = SignalColors.TextPrimary)
+                            Text(ip, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = SignalColors.TextPrimary)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (active) {
-                                    SignalBadge("ACTIVE", SignalColors.Mint)
-                                }
+                                if (active) SignalBadge("ACTIVE", SignalColors.Mint)
                                 if (candidateResolvers.size > 1) {
                                     IconButton(
                                         onClick = { onRemoveCandidate(ip) },
@@ -274,31 +418,38 @@ fun ResolversScreen(
                         }
                     }
                 }
+                if (candidateResolvers.size > preview.size) {
+                    item {
+                        Text(
+                            "+ ${candidateResolvers.size - preview.size} more resolvers in list (all will be scanned automatically)",
+                            color = SignalColors.TextMuted,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.padding(vertical = 8.dp)
+                        )
+                    }
+                }
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                item {
-                    Text(
-                        "${reachable.size} / ${sortedResults.size} reachable · tap card for carrier breakdown",
-                        color = SignalColors.TextMuted,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-                items(sortedResults, key = { it.resolver }) { r ->
+                items(filteredSortedResults, key = { it.resolver }) { r ->
                     val active = activeResolvers.any { it.removeSuffix(":53") == r.resolver.removeSuffix(":53") }
                     val expanded = expandedResolver == r.resolver
                     val rttColor = when {
                         !r.reachable -> SignalColors.Coral
-                        r.bestRttMs < 150 -> SignalColors.Mint
-                        r.bestRttMs < 350 -> SignalColors.Amber
-                        else -> SignalColors.Coral
+                        r.verified && r.bestRttMs < 200 -> SignalColors.Mint
+                        r.verified -> SignalColors.Amber
+                        else -> SignalColors.Amber
                     }
                     BentoCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { expandedResolver = if (expanded) null else r.resolver },
-                        borderColor = if (active) SignalColors.Mint.copy(alpha = 0.65f) else SignalColors.Border
+                        borderColor = when {
+                            active -> SignalColors.Mint.copy(alpha = 0.7f)
+                            r.verified -> SignalColors.Mint.copy(alpha = 0.35f)
+                            else -> SignalColors.Border
+                        }
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -310,8 +461,8 @@ fun ResolversScreen(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 modifier = Modifier.weight(1f)
                             ) {
-                                if (r.serverTagOk) {
-                                    Icon(Icons.Rounded.VerifiedUser, contentDescription = "Verified", tint = SignalColors.Mint, modifier = Modifier.size(16.dp))
+                                if (r.verified) {
+                                    Icon(Icons.Rounded.VerifiedUser, contentDescription = "Handshake verified", tint = SignalColors.Mint, modifier = Modifier.size(16.dp))
                                 }
                                 Text(
                                     text = r.resolver,
@@ -326,7 +477,11 @@ fun ResolversScreen(
                             }
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                                 SignalBadge(
-                                    text = if (r.reachable) "${r.bestRttMs} ms" else "FAIL",
+                                    text = when {
+                                        r.verified -> "${r.bestRttMs} ms"
+                                        r.reachable -> "PROBE"
+                                        else -> "FAIL"
+                                    },
                                     accent = rttColor
                                 )
                                 Icon(
@@ -344,6 +499,10 @@ fun ResolversScreen(
                                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
+                                SignalBadge(
+                                    if (r.verified) "VERIFIED" else "PROBE ONLY",
+                                    if (r.verified) SignalColors.Mint else SignalColors.Amber
+                                )
                                 r.workingCarriers.forEach { c ->
                                     SignalBadge(
                                         c.uppercase(),
@@ -374,13 +533,17 @@ fun ResolversScreen(
                                         text = when {
                                             d.ok && d.serverTagOk -> "OK · ${d.rttMs}ms · ${d.maxUdpPayload}B"
                                             d.ok -> "TAG MISMATCH"
-                                            else -> "TIMEOUT / BLOCKED"
+                                            else -> d.error ?: "TIMEOUT"
                                         },
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 11.sp,
                                         color = if (d.ok && d.serverTagOk) SignalColors.Mint else SignalColors.Coral
                                     )
                                 }
+                            }
+                            if (r.error != null && r.reachable) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(r.error, color = SignalColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
                             }
                             if (r.reachable) {
                                 Spacer(Modifier.height(8.dp))
@@ -390,7 +553,7 @@ fun ResolversScreen(
                                         shape = RoundedCornerShape(8.dp),
                                         border = BorderStroke(1.dp, SignalColors.BorderBright)
                                     ) {
-                                        Text(if (active) "Remove from Pool" else "Toggle in Pool", fontSize = 11.sp)
+                                        Text(if (active) "Remove" else "Add to Active", fontSize = 11.sp)
                                     }
                                     OutlinedButton(
                                         onClick = {
@@ -416,14 +579,14 @@ fun ResolversScreen(
         AlertDialog(
             onDismissRequest = { showAddDialog = false },
             containerColor = SignalColors.Card,
-            title = { Text("Add Resolvers") },
+            title = { Text("Paste Resolvers") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = text,
                         onValueChange = { text = it },
-                        label = { Text("IP or IP:port (comma / newline)") },
-                        minLines = 4,
+                        label = { Text("IPs or IP:port (newline / comma)") },
+                        minLines = 5,
                         modifier = Modifier.fillMaxWidth()
                     )
                     TextButton(onClick = {
@@ -439,7 +602,8 @@ fun ResolversScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    onAddCandidates(text)
+                    val cnt = onAddCandidates(text, "Custom list")
+                    Toast.makeText(ctx, "Added $cnt valid IP(s)", Toast.LENGTH_SHORT).show()
                     showAddDialog = false
                 }) { Text("Add") }
             },

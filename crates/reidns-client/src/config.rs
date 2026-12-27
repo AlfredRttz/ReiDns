@@ -30,6 +30,15 @@ pub struct ClientConfig {
     pub uri: String,
     /// Recursive resolver(s) or direct server address(es), e.g. `["1.1.1.1", "8.8.8.8:53"]`.
     pub resolvers: Vec<String>,
+    /// Optional larger candidate pool (e.g. imported from a 70–5000 line `.txt` file) used for
+    /// automatic live discovery and failover when active resolvers fail.
+    pub candidate_resolvers: Vec<String>,
+    /// Phone's current network DNS servers (discovered locally, tried first during auto-discovery).
+    pub system_dns: Vec<String>,
+    /// Resolver scheduling mode: `"pinned"` (stable best resolver + instant failover) or `"multi"`.
+    pub pool_mode: String,
+    /// Automatically scan candidate list to find handshake-verified live resolvers on connect/failure.
+    pub auto_discover: bool,
     /// Carrier override (`"auto"` or `"txt"|"null"|"svcb"|"https"|"cname"|"aaaa"|"a"`).
     /// When empty, uses the URI's carrier (or `"auto"`).
     pub carrier: String,
@@ -72,6 +81,10 @@ impl Default for ClientConfig {
         Self {
             uri: String::new(),
             resolvers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
+            candidate_resolvers: Vec::new(),
+            system_dns: Vec::new(),
+            pool_mode: "pinned".into(),
+            auto_discover: true,
             carrier: String::new(),
             encoding: String::new(),
             mode: String::new(),
@@ -93,11 +106,22 @@ impl Default for ClientConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PoolMode {
+    /// Stick to the fastest healthy verified resolver for rock-solid RTT and instant failover.
+    Pinned,
+    /// Spread queries across healthy verified resolvers with close RTT.
+    Multi,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResolvedProfile {
     pub uri: ClientUri,
     pub pubkey_tag: [u8; 4],
     pub resolvers: Vec<SocketAddr>,
+    pub candidate_resolvers: Vec<SocketAddr>,
+    pub pool_mode: PoolMode,
+    pub auto_discover: bool,
     pub carrier: Option<Carrier>,
     pub encoding: LabelEncoding,
     pub stealth: bool,
@@ -120,11 +144,42 @@ impl ClientConfig {
             if trimmed.is_empty() {
                 continue;
             }
-            resolvers.push(parse_resolver_addr(trimmed)?);
+            if let Ok(sa) = parse_resolver_addr(trimmed) {
+                if !resolvers.contains(&sa) {
+                    resolvers.push(sa);
+                }
+            }
+        }
+        // Build deduplicated candidate list: system_dns first, then resolvers, then imported file pool.
+        let mut candidate_resolvers = Vec::new();
+        for raw in self
+            .system_dns
+            .iter()
+            .chain(self.resolvers.iter())
+            .chain(self.candidate_resolvers.iter())
+        {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(sa) = parse_resolver_addr(trimmed) {
+                if !candidate_resolvers.contains(&sa) {
+                    candidate_resolvers.push(sa);
+                }
+            }
         }
         if resolvers.is_empty() {
-            return Err("at least one resolver is required".into());
+            if let Some(&first) = candidate_resolvers.first() {
+                resolvers.push(first);
+            } else {
+                return Err("at least one resolver is required".into());
+            }
         }
+        let pool_mode = if self.pool_mode.trim().eq_ignore_ascii_case("multi") {
+            PoolMode::Multi
+        } else {
+            PoolMode::Pinned
+        };
 
         let carrier_raw = self.carrier.trim().to_ascii_lowercase();
         let carrier = if carrier_raw.is_empty() {
@@ -167,6 +222,9 @@ impl ClientConfig {
             uri,
             pubkey_tag,
             resolvers,
+            candidate_resolvers,
+            pool_mode,
+            auto_discover: self.auto_discover,
             carrier,
             encoding,
             stealth,

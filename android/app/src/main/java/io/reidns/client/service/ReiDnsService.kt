@@ -31,6 +31,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.json.JSONObject
+import java.net.Inet4Address
 import java.util.concurrent.atomic.AtomicLong
 
 class ReiDnsService : VpnService() {
@@ -73,13 +74,37 @@ class ReiDnsService : VpnService() {
             }
             context.startService(intent)
         }
+
+        /** Reads DNS servers from the active non-VPN network (kept strictly local, never exported). */
+        @Suppress("DEPRECATION")
+        fun readSystemDnsServers(context: Context): List<String> = runCatching {
+            val cm = context.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
+            val out = LinkedHashSet<String>()
+            for (net in cm.allNetworks) {
+                val caps = cm.getNetworkCapabilities(net) ?: continue
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
+                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
+                val lp = cm.getLinkProperties(net) ?: continue
+                for (addr in lp.dnsServers) {
+                    val host = addr.hostAddress ?: continue
+                    // Skip loopback / link-local / IPv6 scoped addresses that cannot forward public zones.
+                    if (addr.isLoopbackAddress || addr.isLinkLocalAddress || host.contains('%')) continue
+                    if (addr is Inet4Address) {
+                        out.add(host)
+                    }
+                }
+            }
+            out.toList()
+        }.getOrDefault(emptyList())
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var monitorJob: Job? = null
+    private var netDebounceJob: Job? = null
     private var tunPfd: ParcelFileDescriptor? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
-    private val lastNetId = AtomicLong(-1L)
+    private val activeNetId = AtomicLong(-1L)
+    private val lostPrevNet = AtomicLong(-1L)
 
     override fun onCreate() {
         super.onCreate()
@@ -114,10 +139,12 @@ class ReiDnsService : VpnService() {
         }
         val settings = repo.loadSettings()
         val resolvers = repo.loadActiveResolvers()
+        val candidates = repo.loadCandidateResolvers()
+        val systemDns = readSystemDnsServers(this)
         repo.saveSettings(settings.copy(shouldAutoResume = true))
 
-        val startLabel = if (intent?.action == ACTION_RECONNECT) "Reconnecting ReiDns…" else "Starting ReiDns…"
-        promoteForeground(buildNotification(startLabel, profile.name))
+        val startLabel = if (intent?.action == ACTION_RECONNECT) "Reconnecting ReiDns…" else "Finding live resolver…"
+        promoteForeground(buildNotification(startLabel, "${candidates.size} candidates · ${profile.name}"))
 
         scope.launch {
             stopEngineOnly()
@@ -181,7 +208,7 @@ class ReiDnsService : VpnService() {
                 tunPfd = null
             }
 
-            val cfgJson = repo.buildEngineConfigJson(profile, resolvers, settings)
+            val cfgJson = repo.buildEngineConfigJson(profile, resolvers, candidates, systemDns, settings)
             val vpnObj: VpnService? = if (tunFd >= 0) this@ReiDnsService else null
             val rc = runCatching { ReiDnsNative.nativeStart(cfgJson, tunFd, vpnObj) }.getOrElse {
                 runCatching { pendingPfd?.close() }
@@ -201,6 +228,10 @@ class ReiDnsService : VpnService() {
         return START_STICKY
     }
 
+    /**
+     * Tracks underlying non-VPN network loss/handover with debouncing so secondary interfaces
+     * (like captive-portal checks or dual-SIM background radios) never cause spurious 1s reconnects!
+     */
     private fun registerNetworkCallback() {
         unregisterNetworkCallback()
         runCatching {
@@ -211,14 +242,23 @@ class ReiDnsService : VpnService() {
                 .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    val nid = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-                        network.networkHandle
-                    } else {
-                        network.hashCode().toLong()
+                    val nid = networkHandleOf(network)
+                    val cur = activeNetId.get()
+                    if (cur == -1L) {
+                        activeNetId.set(nid)
+                        return
                     }
-                    val prev = lastNetId.getAndSet(nid)
-                    if (prev != -1L && prev != nid && ReiDnsNative.loaded && ReiDnsNative.nativeIsRunning()) {
-                        ReiDnsNative.nativeOnNetworkChanged()
+                    // Only reset if the previous active underlying network was actually lost.
+                    if (lostPrevNet.get() == cur && cur != nid) {
+                        activeNetId.set(nid)
+                        scheduleNetworkReset()
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    val nid = networkHandleOf(network)
+                    if (activeNetId.get() == nid) {
+                        lostPrevNet.set(nid)
                     }
                 }
             }
@@ -227,10 +267,27 @@ class ReiDnsService : VpnService() {
         }
     }
 
+    private fun networkHandleOf(network: Network): Long =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) network.networkHandle
+        else network.hashCode().toLong()
+
+    private fun scheduleNetworkReset() {
+        netDebounceJob?.cancel()
+        netDebounceJob = scope.launch {
+            delay(1800L)
+            if (isActive && ReiDnsNative.loaded && ReiDnsNative.nativeIsRunning()) {
+                ReiDnsNative.nativeOnNetworkChanged()
+            }
+        }
+    }
+
     private fun unregisterNetworkCallback() {
+        netDebounceJob?.cancel()
+        netDebounceJob = null
         val cb = netCallback ?: return
         netCallback = null
-        lastNetId.set(-1L)
+        activeNetId.set(-1L)
+        lostPrevNet.set(-1L)
         runCatching {
             val cm = getSystemService(ConnectivityManager::class.java)
             cm?.unregisterNetworkCallback(cb)
@@ -250,14 +307,16 @@ class ReiDnsService : VpnService() {
                     val rxBps = obj.optLong("rx_bps", 0L)
                     val txBps = obj.optLong("tx_bps", 0L)
                     val resolver = obj.optString("active_resolver", "")
+                    val standby = obj.optInt("standby_resolvers", 0)
                     val lastErr = obj.optString("last_error", "")
                     val title = when (state) {
                         "connected" -> buildList {
                             add("ReiDns · ${mode.label}")
                             if (carrier.isNotBlank()) add(carrier)
                             if (rtt > 0) add("${rtt}ms")
+                            if (standby > 0) add("+$standby bak")
                         }.joinToString(" · ")
-                        "probing" -> "Probing DNS carriers…"
+                        "probing" -> "Finding live resolver…"
                         "handshaking" -> "Handshaking…"
                         "reconnecting" -> "Reconnecting…"
                         "error" -> "ReiDns · Error"

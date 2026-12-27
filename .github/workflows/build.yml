@@ -267,4 +267,4 @@ jobs:
           fi
           gh release create "$TAG" dist/*.apk dist/reidns-* dist/SHA256SUMS.txt \
             --title "ReiDns v${VER} - Build #${GITHUB_RUN_NUMBER}" \
-            --notes "ReiDns v${VER}: zero-drop FIFO TUN/tunnel queues, Open+Data+Fin coalescing, parallel carrier probing, adaptive pipeline & max_down (TC=1 fallback), live DNS+HTTP health check, upgraded Android UI, and permanent release signing (${CERT_LINE:-verified})."
+            --notes "ReiDns v${VER}: smart bounded-concurrency resolver scanner with real Ed25519 handshake verification, Import from File (.txt, supports 70-5000+ IPs), auto-discover & pinned failover (keeps live session across resolver switch), local phone DNS discovery, debounced network-change fix, and permanent release signing (${CERT_LINE:-verified})."

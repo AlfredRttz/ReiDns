@@ -96,6 +96,7 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
     val activeProfileId by vm.activeProfileId.collectAsState()
     val activeResolvers by vm.activeResolvers.collectAsState()
     val candidateResolvers by vm.candidateResolvers.collectAsState()
+    val candidateSourceName by vm.candidateSourceName.collectAsState()
     val selectedCarriers by vm.selectedProbeCarriers.collectAsState()
     val settings by vm.settings.collectAsState()
     val telemetry by vm.telemetry.collectAsState()
@@ -103,6 +104,7 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
     val txHistory by vm.txHistory.collectAsState()
     val logs by vm.logs.collectAsState()
     val probeResults by vm.probeResults.collectAsState()
+    val probeProgress by vm.probeProgress.collectAsState()
     val probing by vm.probing.collectAsState()
     val probeError by vm.probeError.collectAsState()
     val apps by vm.installedApps.collectAsState()
@@ -204,6 +206,8 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                     Tab.TUNNEL -> TunnelScreen(
                         profile = activeProfile,
                         resolvers = activeResolvers,
+                        candidateCount = candidateResolvers.size,
+                        candidateSourceName = candidateSourceName,
                         settings = settings,
                         telemetry = telemetry,
                         rxHistory = rxHistory,
@@ -229,18 +233,29 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                         onDelete = vm::deleteProfile
                     )
                     Tab.RESOLVERS -> ResolversScreen(
+                        settings = settings,
                         activeResolvers = activeResolvers,
                         candidateResolvers = candidateResolvers,
+                        candidateSourceName = candidateSourceName,
                         selectedCarriers = selectedCarriers,
                         probeResults = probeResults,
+                        probeProgress = probeProgress,
                         probing = probing,
                         probeError = probeError,
                         onToggleCarrier = vm::toggleProbeCarrier,
                         onToggleActiveResolver = vm::toggleActiveResolver,
                         onUseTopResolvers = vm::setActiveResolvers,
+                        onApplyVerifiedAndConnect = { results ->
+                            val n = vm.applyVerifiedAndConnect(results)
+                            if (n > 0) tab = Tab.TUNNEL
+                            n
+                        },
+                        onImportFile = vm::importResolversFromFile,
                         onAddCandidates = vm::addCandidateResolvers,
                         onRemoveCandidate = vm::removeCandidateResolver,
                         onResetCandidates = vm::resetCandidateResolvers,
+                        onPoolModeChange = vm::setPoolMode,
+                        onAutoDiscoverChange = { v -> vm.updateSettings { it.copy(autoDiscover = v) } },
                         onClearResults = vm::clearProbeResults,
                         onStartProbe = vm::runProbeScan,
                         onCancelProbe = vm::cancelProbe

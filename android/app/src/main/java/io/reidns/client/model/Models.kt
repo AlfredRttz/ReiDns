@@ -11,6 +11,11 @@ enum class SplitMode(val id: String, val label: String) {
     ONLY("only", "Only Selected")
 }
 
+enum class PoolMode(val id: String, val label: String, val desc: String) {
+    PINNED("pinned", "Pinned + Failover", "Stays on fastest verified resolver; auto-switches if it drops"),
+    MULTI("multi", "Multi-Striping", "Splits traffic across fast verified resolvers")
+}
+
 enum class SpeedPreset(
     val id: String,
     val label: String,
@@ -52,6 +57,8 @@ data class AppSettings(
     val tcpDns: Boolean = false,
     val ednsUdpSize: Int = 1232,
     val autoReconnect: Boolean = true,
+    val poolMode: PoolMode = PoolMode.PINNED,
+    val autoDiscover: Boolean = true,
     val remoteDns: String = "1.1.1.1:53",
     val tunMtu: Int = 1400,
     val blockQuic: Boolean = true,
@@ -89,6 +96,10 @@ data class Telemetry(
     val dnsErrors: Long = 0L,
     val truncatedReplies: Long = 0L,
     val serverRefused: Long = 0L,
+    val poolMode: String = "pinned",
+    val verifiedResolvers: Int = 0,
+    val candidateCount: Int = 0,
+    val standbyResolvers: Int = 0,
     val lastError: String = ""
 ) {
     val isConnected: Boolean get() = state == "connected"
@@ -123,13 +134,15 @@ data class CarrierProbe(
     val ok: Boolean,
     val rttMs: Int,
     val maxUdpPayload: Int,
-    val serverTagOk: Boolean
+    val serverTagOk: Boolean,
+    val error: String? = null
 )
 
 data class ProbeResult(
     val resolver: String,
     val reachable: Boolean,
     val serverTagOk: Boolean,
+    val verified: Boolean = false,
     val bestCarrier: String?,
     val bestRttMs: Int,
     val maxUdpPayload: Int,
@@ -138,6 +151,15 @@ data class ProbeResult(
     val workingCarriers: List<String>,
     val details: List<CarrierProbe>,
     val error: String?
+)
+
+data class ProbeProgress(
+    val running: Boolean = false,
+    val total: Int = 0,
+    val done: Int = 0,
+    val alive: Int = 0,
+    val verified: Int = 0,
+    val phase: String = ""
 )
 
 data class AppEntry(

@@ -23,7 +23,9 @@ fn print_help() {
     println!(
         "ReiDns Client v{VERSION} — Fast encrypted DNS tunnel client (SOCKS5 + HTTP + Scanner)\n\n\
          Usage:\n\
-           reidns-client run --uri <reidns://...> --resolver <ip[:port],...> [options]\n\
+           reidns-client run --uri <reidns://...> [--resolver <ip[:port],...>] [--resolvers-file <list.txt>]\n\
+             --pool-mode <pinned|multi>   Resolver strategy (default: pinned + failover)\n\
+             --no-auto-discover           Disable automatic scanning of candidate list\n\
              --socks <127.0.0.1:10808>    Local SOCKS5 listen address (\"off\" disables)\n\
              --http <127.0.0.1:10809>     Local HTTP proxy listen address (\"off\" disables)\n\
              --carrier <auto|txt|null|svcb|https|cname|aaaa|a>\n\
@@ -47,7 +49,7 @@ fn print_help() {
 
 async fn cmd_run(args: &[String]) -> Result<(), String> {
     let uri = flag_val(args, "--uri").ok_or("missing --uri <reidns://...>")?;
-    let resolvers: Vec<String> = flag_val(args, "--resolver")
+    let mut resolvers: Vec<String> = flag_val(args, "--resolver")
         .or_else(|| flag_val(args, "--resolvers"))
         .map(|s| {
             s.split(',')
@@ -55,11 +57,30 @@ async fn cmd_run(args: &[String]) -> Result<(), String> {
                 .filter(|x| !x.is_empty())
                 .collect()
         })
-        .unwrap_or_else(|| vec!["1.1.1.1".into(), "8.8.8.8".into()]);
+        .unwrap_or_default();
+    let candidate_resolvers: Vec<String> = if let Some(path) = flag_val(args, "--resolvers-file") {
+        let raw = fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
+        raw.lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if resolvers.is_empty() {
+        if !candidate_resolvers.is_empty() {
+            resolvers = candidate_resolvers.iter().take(4).cloned().collect();
+        } else {
+            resolvers = vec!["1.1.1.1".into(), "8.8.8.8".into()];
+        }
+    }
 
     let mut cfg = ClientConfig {
         uri,
         resolvers,
+        candidate_resolvers,
+        pool_mode: flag_val(args, "--pool-mode").unwrap_or_else(|| "pinned".into()),
+        auto_discover: !has_flag(args, "--no-auto-discover"),
         carrier: flag_val(args, "--carrier").unwrap_or_default(),
         encoding: flag_val(args, "--enc").unwrap_or_default(),
         mode: flag_val(args, "--mode").unwrap_or_default(),
@@ -197,8 +218,9 @@ async fn cmd_probe(args: &[String]) -> Result<(), String> {
         println!("ReiDns Resolver Probe ({} tested):", results.len());
         for r in &results {
             if r.reachable {
+                let tag = if r.verified { "VER" } else { "PRB" };
                 println!(
-                    "  OK   {:21}  {:4}ms  best={:5}  udp={}B  carriers=[{}]  {}{}",
+                    "  {tag}  {:21}  {:4}ms  best={:5}  udp={}B  carriers=[{}]  {}{}",
                     r.resolver,
                     r.best_rtt_ms,
                     r.best_carrier.as_deref().unwrap_or("-"),

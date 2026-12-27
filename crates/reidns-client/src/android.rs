@@ -1,6 +1,6 @@
 use crate::config::{build_uri_from_input, parse_uri_summary, BuildUriInput, ClientConfig};
 use crate::logs::LogBuffer;
-use crate::probe::probe_resolvers;
+use crate::probe::{probe_resolvers_ex, ProbeProgress};
 use crate::proxy::{spawn_http_proxy_server, spawn_socks5_server};
 use crate::tun::{spawn_tun_loop, TunConfig, TunHandle};
 use crate::tunnel::{spawn_tunnel, EngineState, ProtectSocketFn, TelemetrySnapshot, TunnelHandle};
@@ -28,8 +28,10 @@ struct RunningEngine {
 struct GlobalState {
     rt: Runtime,
     engine: Mutex<Option<RunningEngine>>,
+    active_protect: Mutex<Option<ProtectSocketFn>>,
     last_logs: Arc<LogBuffer>,
     probe_cancel: Mutex<Option<Arc<AtomicBool>>>,
+    probe_progress: Arc<ProbeProgress>,
 }
 
 fn state() -> &'static GlobalState {
@@ -43,8 +45,10 @@ fn state() -> &'static GlobalState {
         GlobalState {
             rt,
             engine: Mutex::new(None),
+            active_protect: Mutex::new(None),
             last_logs: Arc::new(LogBuffer::new(false)),
             probe_cancel: Mutex::new(None),
+            probe_progress: Arc::new(ProbeProgress::default()),
         }
     })
 }
@@ -79,6 +83,9 @@ fn make_protect_fn(jvm: JavaVM, vpn_ref: GlobalRef) -> ProtectSocketFn {
 
 fn stop_inner() {
     let st = state();
+    if let Ok(mut p) = st.active_protect.lock() {
+        *p = None;
+    }
     let taken = st.engine.lock().ok().and_then(|mut g| g.take());
     if let Some(eng) = taken {
         if let Some(t) = eng.tun {
@@ -129,6 +136,9 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeSta
         };
 
         let st = state();
+        if let Ok(mut p) = st.active_protect.lock() {
+            *p = protect.clone();
+        }
         let logs = Arc::clone(&st.last_logs);
         logs.info("engine", format!("starting ReiDns client v{VERSION}"));
 
@@ -283,6 +293,10 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeGet
                 dns_errors: 0,
                 truncated_replies: 0,
                 server_refused: 0,
+                pool_mode: "pinned".into(),
+                verified_resolvers: 0,
+                candidate_count: 0,
+                standby_resolvers: 0,
                 last_error: String::new(),
             });
         serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into())
@@ -343,14 +357,19 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativePro
         if let Ok(mut g) = state().probe_cancel.lock() {
             *g = Some(Arc::clone(&cancel));
         }
+        let active_protect = state().active_protect.lock().ok().and_then(|g| g.clone());
+        let progress = Arc::clone(&state().probe_progress);
 
-        let res = state().rt.block_on(probe_resolvers(
+        let res = state().rt.block_on(probe_resolvers_ex(
             &uri_s,
             &resolvers,
             &carriers,
             Duration::from_millis(timeout_ms.clamp(250, 5000) as u64),
-            concurrency.clamp(1, 48) as usize,
+            concurrency.clamp(4, 24) as usize,
             cancel,
+            active_protect,
+            Some(progress),
+            true,
         ));
         match res {
             Ok(list) => serde_json::to_string(&list).unwrap_or_else(|_| "[]".into()),
@@ -358,6 +377,19 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativePro
         }
     }))
     .unwrap_or_else(|_| "[]".into());
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeGetProbeProgressJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let snap = state().probe_progress.snapshot();
+        serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into())
+    }))
+    .unwrap_or_else(|_| "{}".into());
     to_jstring(&mut env, &out)
 }
 

@@ -50,6 +50,7 @@ import androidx.compose.ui.unit.sp
 import io.reidns.client.BuildConfig
 import io.reidns.client.model.ALL_CARRIERS
 import io.reidns.client.model.AppSettings
+import io.reidns.client.model.PoolMode
 import io.reidns.client.model.SpeedPreset
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.theme.SignalColors
@@ -235,6 +236,20 @@ fun SettingsScreen(
             }
             ToggleRow("Auto-Reconnect", settings.autoReconnect) { v ->
                 onUpdate { s -> s.copy(autoReconnect = v) }
+            }
+            ToggleRow("Auto-discover live resolvers from list", settings.autoDiscover) { v ->
+                onUpdate { s -> s.copy(autoDiscover = v) }
+            }
+            Spacer(Modifier.height(6.dp))
+            Text("Resolver Pool Strategy", fontSize = 12.sp, color = SignalColors.TextSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PoolMode.entries.forEach { pm ->
+                    FilterChip(
+                        selected = settings.poolMode == pm,
+                        onClick = { onUpdate { s -> s.copy(poolMode = pm) } },
+                        label = { Text(pm.label, fontSize = 10.sp) }
+                    )
+                }
             }
         }
 

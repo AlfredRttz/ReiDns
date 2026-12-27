@@ -3,14 +3,59 @@ package io.reidns.client.data
 import android.content.Context
 import io.reidns.client.model.AppSettings
 import io.reidns.client.model.DEFAULT_PUBLIC_RESOLVERS
+import io.reidns.client.model.PoolMode
 import io.reidns.client.model.ServerProfile
 import io.reidns.client.model.SplitMode
 import io.reidns.client.model.TunnelMode
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 
 class PreferencesRepo(context: Context) {
     private val prefs = context.getSharedPreferences("reidns_store_v1", Context.MODE_PRIVATE)
+    private val poolFile = File(context.filesDir, "resolvers_pool.txt")
+
+    companion object {
+        private val IPV4_RE = Regex("""^(\d{1,3}\.){3}\d{1,3}(:\d{1,5})?$""")
+        private val IPV6_RE = Regex("""^(\[[0-9a-fA-F:]+\](:\d{1,5})?|[0-9a-fA-F:]+:[0-9a-fA-F:]+)$""")
+
+        /**
+         * Parses a free-form resolver list file (`.txt`, `.csv`, pasted text) ignoring comments,
+         * blank lines, and invalid tokens while preserving order and deduplicating.
+         */
+        fun parseResolverText(raw: String): List<String> {
+            val out = LinkedHashSet<String>()
+            for (line in raw.lineSequence()) {
+                val stripped = line.substringBefore('#').substringBefore(';').trim()
+                if (stripped.isEmpty()) continue
+                for (tok in stripped.split(',', ' ', '\t')) {
+                    val item = tok.trim()
+                    if (item.isEmpty()) continue
+                    if (isValidResolverToken(item)) {
+                        out.add(item)
+                    }
+                }
+            }
+            return out.toList()
+        }
+
+        private fun isValidResolverToken(s: String): Boolean {
+            if (IPV4_RE.matches(s)) {
+                val ipPart = s.substringBefore(':')
+                val okOctets = ipPart.split('.').all { it.toIntOrNull() in 0..255 }
+                if (!okOctets) return false
+                if (s.contains(':')) {
+                    val port = s.substringAfter(':').toIntOrNull() ?: return false
+                    return port in 1..65535
+                }
+                return true
+            }
+            if (IPV6_RE.matches(s)) {
+                return true
+            }
+            return false
+        }
+    }
 
     fun loadProfiles(): List<ServerProfile> {
         val raw = prefs.getString("profiles", null) ?: return emptyList()
@@ -77,17 +122,45 @@ class PreferencesRepo(context: Context) {
         prefs.edit().putString("active_resolvers", JSONArray(list.distinct()).toString()).apply()
     }
 
+    /** Reads the potentially large candidate resolver pool from `filesDir/resolvers_pool.txt`. */
     fun loadCandidateResolvers(): List<String> {
-        val raw = prefs.getString("candidate_resolvers", null) ?: return DEFAULT_PUBLIC_RESOLVERS
-        return runCatching {
-            val arr = JSONArray(raw)
-            List(arr.length()) { arr.optString(it).trim() }.filter { it.isNotEmpty() }
-        }.getOrDefault(DEFAULT_PUBLIC_RESOLVERS).ifEmpty { DEFAULT_PUBLIC_RESOLVERS }
+        if (poolFile.exists()) {
+            val loaded = runCatching { parseResolverText(poolFile.readText()) }.getOrDefault(emptyList())
+            if (loaded.isNotEmpty()) return loaded
+        }
+        // Migrate legacy SharedPreferences list seamlessly if present.
+        val legacy = prefs.getString("candidate_resolvers", null)
+        if (legacy != null) {
+            val list = runCatching {
+                val arr = JSONArray(legacy)
+                List(arr.length()) { arr.optString(it).trim() }.filter { it.isNotEmpty() }
+            }.getOrDefault(emptyList())
+            if (list.isNotEmpty()) {
+                saveCandidateResolvers(list, loadCandidateSourceName())
+                prefs.edit().remove("candidate_resolvers").apply()
+                return list
+            }
+        }
+        return DEFAULT_PUBLIC_RESOLVERS
     }
 
-    fun saveCandidateResolvers(list: List<String>) {
-        prefs.edit().putString("candidate_resolvers", JSONArray(list.distinct()).toString()).apply()
+    fun saveCandidateResolvers(list: List<String>, sourceName: String? = null) {
+        val distinct = list.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        runCatching {
+            val tmp = File(poolFile.parentFile, "resolvers_pool.txt.tmp")
+            tmp.writeText(distinct.joinToString("\n"))
+            if (!tmp.renameTo(poolFile)) {
+                poolFile.writeText(distinct.joinToString("\n"))
+                tmp.delete()
+            }
+        }
+        if (sourceName != null) {
+            prefs.edit().putString("candidate_source_name", sourceName).apply()
+        }
     }
+
+    fun loadCandidateSourceName(): String =
+        prefs.getString("candidate_source_name", "Built-in defaults") ?: "Built-in defaults"
 
     fun loadSettings(): AppSettings {
         val raw = prefs.getString("settings", null) ?: return AppSettings()
@@ -114,6 +187,8 @@ class PreferencesRepo(context: Context) {
                 tcpDns = o.optBoolean("tcpDns", false),
                 ednsUdpSize = o.optInt("ednsUdpSize", 1232).coerceIn(512, 4096),
                 autoReconnect = o.optBoolean("autoReconnect", true),
+                poolMode = if (o.optString("poolMode") == "multi") PoolMode.MULTI else PoolMode.PINNED,
+                autoDiscover = o.optBoolean("autoDiscover", true),
                 remoteDns = o.optString("remoteDns", "1.1.1.1:53"),
                 tunMtu = o.optInt("tunMtu", 1400).coerceIn(1200, 1500),
                 blockQuic = o.optBoolean("blockQuic", true),
@@ -145,6 +220,8 @@ class PreferencesRepo(context: Context) {
             put("tcpDns", s.tcpDns)
             put("ednsUdpSize", s.ednsUdpSize)
             put("autoReconnect", s.autoReconnect)
+            put("poolMode", s.poolMode.id)
+            put("autoDiscover", s.autoDiscover)
             put("remoteDns", s.remoteDns)
             put("tunMtu", s.tunMtu)
             put("blockQuic", s.blockQuic)
@@ -157,10 +234,20 @@ class PreferencesRepo(context: Context) {
         prefs.edit().putString("settings", o.toString()).apply()
     }
 
-    fun buildEngineConfigJson(profile: ServerProfile, resolvers: List<String>, s: AppSettings): String {
+    fun buildEngineConfigJson(
+        profile: ServerProfile,
+        resolvers: List<String>,
+        candidateResolvers: List<String>,
+        systemDns: List<String>,
+        s: AppSettings
+    ): String {
         return JSONObject().apply {
             put("uri", profile.uri)
             put("resolvers", JSONArray(resolvers))
+            put("candidate_resolvers", JSONArray(candidateResolvers))
+            put("system_dns", JSONArray(systemDns))
+            put("pool_mode", s.poolMode.id)
+            put("auto_discover", s.autoDiscover)
             put("carrier", s.carrierOverride)
             put("encoding", s.encodingOverride)
             put("mode", s.modeOverride)
@@ -184,11 +271,12 @@ class PreferencesRepo(context: Context) {
     fun exportBackupJson(): String {
         return JSONObject().apply {
             put("app", "ReiDns")
-            put("version", 2)
+            put("version", 3)
             put("profiles", JSONArray(prefs.getString("profiles", "[]") ?: "[]"))
             put("active_profile_id", loadActiveProfileId() ?: "")
             put("active_resolvers", JSONArray(loadActiveResolvers()))
-            put("candidate_resolvers", JSONArray(loadCandidateResolvers()))
+            put("candidate_resolvers", JSONArray(loadCandidateResolvers().take(500)))
+            put("candidate_source_name", loadCandidateSourceName())
         }.toString(2)
     }
 
@@ -235,7 +323,9 @@ class PreferencesRepo(context: Context) {
         }
         o.optJSONArray("candidate_resolvers")?.let { arr ->
             val list = List(arr.length()) { arr.optString(it).trim() }.filter { it.isNotEmpty() }
-            if (list.isNotEmpty()) saveCandidateResolvers(list)
+            if (list.isNotEmpty()) {
+                saveCandidateResolvers(list, o.optString("candidate_source_name", "Backup"))
+            }
         }
         count
     }

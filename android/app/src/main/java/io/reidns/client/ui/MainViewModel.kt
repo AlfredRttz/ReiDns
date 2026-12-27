@@ -14,6 +14,8 @@ import io.reidns.client.model.AppSettings
 import io.reidns.client.model.CarrierProbe
 import io.reidns.client.model.DEFAULT_PUBLIC_RESOLVERS
 import io.reidns.client.model.LogItem
+import io.reidns.client.model.PoolMode
+import io.reidns.client.model.ProbeProgress
 import io.reidns.client.model.ProbeResult
 import io.reidns.client.model.SelfTestReport
 import io.reidns.client.model.ServerProfile
@@ -51,6 +53,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _candidateResolvers = MutableStateFlow(repo.loadCandidateResolvers())
     val candidateResolvers: StateFlow<List<String>> = _candidateResolvers.asStateFlow()
+
+    private val _candidateSourceName = MutableStateFlow(repo.loadCandidateSourceName())
+    val candidateSourceName: StateFlow<String> = _candidateSourceName.asStateFlow()
+
+    private val _probeProgress = MutableStateFlow(ProbeProgress())
+    val probeProgress: StateFlow<ProbeProgress> = _probeProgress.asStateFlow()
 
     private val _settings = MutableStateFlow(repo.loadSettings())
     val settings: StateFlow<AppSettings> = _settings.asStateFlow()
@@ -281,14 +289,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun addCandidateResolvers(raw: String) {
-        val added = raw.split(',', '\n', ';', ' ')
-            .map { it.trim() }
-            .filter { it.isNotEmpty() }
-        if (added.isEmpty()) return
+    fun addCandidateResolvers(raw: String, sourceLabel: String? = null): Int {
+        val added = io.reidns.client.data.PreferencesRepo.parseResolverText(raw)
+        if (added.isEmpty()) return 0
         val merged = (_candidateResolvers.value + added).distinct()
         _candidateResolvers.value = merged
-        repo.saveCandidateResolvers(merged)
+        val label = sourceLabel ?: _candidateSourceName.value
+        _candidateSourceName.value = label
+        repo.saveCandidateResolvers(merged, label)
+        return added.size
+    }
+
+    /** Replaces the candidate pool from an imported `.txt` file (supports 70–5000+ resolvers). */
+    fun importResolversFromFile(raw: String, fileName: String, replaceExisting: Boolean = true): Result<Int> {
+        val parsed = io.reidns.client.data.PreferencesRepo.parseResolverText(raw)
+        if (parsed.isEmpty()) {
+            return Result.failure(IllegalArgumentException("No valid IPv4/IPv6 resolver addresses found in file"))
+        }
+        val finalList = if (replaceExisting) parsed else (_candidateResolvers.value + parsed).distinct()
+        _candidateResolvers.value = finalList
+        _candidateSourceName.value = fileName
+        repo.saveCandidateResolvers(finalList, fileName)
+        return Result.success(parsed.size)
     }
 
     fun removeCandidateResolver(ip: String) {
@@ -301,7 +323,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetCandidateResolvers() {
         _candidateResolvers.value = DEFAULT_PUBLIC_RESOLVERS
-        repo.saveCandidateResolvers(DEFAULT_PUBLIC_RESOLVERS)
+        _candidateSourceName.value = "Built-in defaults"
+        repo.saveCandidateResolvers(DEFAULT_PUBLIC_RESOLVERS, "Built-in defaults")
+    }
+
+    fun setPoolMode(mode: PoolMode) {
+        updateSettings { it.copy(poolMode = mode) }
+    }
+
+    fun applyVerifiedAndConnect(results: List<ProbeResult>, maxCount: Int = 5): Int {
+        val verified = results.filter { it.verified }.map { it.resolver.removeSuffix(":53") }.distinct()
+        val chosen = if (verified.isNotEmpty()) {
+            verified.take(maxCount)
+        } else {
+            results.filter { it.reachable }.map { it.resolver.removeSuffix(":53") }.distinct().take(maxCount)
+        }
+        if (chosen.isEmpty()) return 0
+        _activeResolvers.value = chosen
+        repo.saveActiveResolvers(chosen)
+        if (_telemetry.value.isConnected || _telemetry.value.isBusy) {
+            reconnectTunnel()
+        } else {
+            startTunnel()
+        }
+        return chosen.size
     }
 
     fun clearProbeResults() {
@@ -333,18 +378,44 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _probing.value = true
         _probeError.value = null
         val candidates = _candidateResolvers.value
+        _probeProgress.value = ProbeProgress(running = true, total = candidates.size, done = 0, alive = 0, verified = 0, phase = "probing")
         val carriers = _selectedProbeCarriers.value.filter { it in ALL_CARRIERS }.ifEmpty { listOf("txt") }
+        val progressPoller = viewModelScope.launch(Dispatchers.IO) {
+            while (isActive && _probing.value) {
+                runCatching {
+                    val pr = JSONObject(ReiDnsNative.nativeGetProbeProgressJson())
+                    _probeProgress.value = ProbeProgress(
+                        running = pr.optBoolean("running", true),
+                        total = pr.optInt("total", candidates.size),
+                        done = pr.optInt("done", 0),
+                        alive = pr.optInt("alive", 0),
+                        verified = pr.optInt("verified", 0),
+                        phase = pr.optString("phase", "probing")
+                    )
+                }
+                delay(250L)
+            }
+        }
         probeJob = viewModelScope.launch(Dispatchers.IO) {
             val raw = ReiDnsNative.nativeProbeResolversJson(
                 profile.uri,
                 candidates.joinToString(","),
                 carriers.joinToString(","),
-                1200,
-                16
+                1100,
+                20
             )
+            progressPoller.cancel()
             val parsed = parseProbeResults(raw)
             _probeResults.value = parsed.first
             _probeError.value = parsed.second
+            _probeProgress.value = ProbeProgress(
+                running = false,
+                total = candidates.size,
+                done = parsed.first.size,
+                alive = parsed.first.count { it.reachable },
+                verified = parsed.first.count { it.verified },
+                phase = "done"
+            )
             _probing.value = false
         }
     }
@@ -406,6 +477,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _activeProfileId.value = repo.loadActiveProfileId() ?: _profiles.value.firstOrNull()?.id
             _activeResolvers.value = repo.loadActiveResolvers()
             _candidateResolvers.value = repo.loadCandidateResolvers()
+            _candidateSourceName.value = repo.loadCandidateSourceName()
         }
         return res
     }
@@ -485,6 +557,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             dnsErrors = o.optLong("dns_errors", 0L),
             truncatedReplies = o.optLong("truncated_replies", 0L),
             serverRefused = o.optLong("server_refused", 0L),
+            poolMode = o.optString("pool_mode", "pinned"),
+            verifiedResolvers = o.optInt("verified_resolvers", 0),
+            candidateCount = o.optInt("candidate_count", 0),
+            standbyResolvers = o.optInt("standby_resolvers", 0),
             lastError = o.optString("last_error", "")
         )
     }.getOrDefault(Telemetry())
@@ -544,7 +620,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             ok = d.optBoolean("ok", false),
                             rttMs = d.optInt("rtt_ms", 0),
                             maxUdpPayload = d.optInt("max_udp_payload", 0),
-                            serverTagOk = d.optBoolean("server_tag_ok", false)
+                            serverTagOk = d.optBoolean("server_tag_ok", false),
+                            error = d.optString("error").takeIf { it.isNotBlank() && it != "null" }
                         )
                     }
                     add(
@@ -552,6 +629,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             resolver = o.optString("resolver", ""),
                             reachable = o.optBoolean("reachable", false),
                             serverTagOk = o.optBoolean("server_tag_ok", false),
+                            verified = o.optBoolean("verified", false),
                             bestCarrier = o.optString("best_carrier").takeIf { it.isNotBlank() && it != "null" },
                             bestRttMs = o.optInt("best_rtt_ms", 0),
                             maxUdpPayload = o.optInt("max_udp_payload", 0),

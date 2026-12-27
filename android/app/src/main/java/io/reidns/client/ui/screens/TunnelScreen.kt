@@ -87,6 +87,8 @@ import kotlinx.coroutines.delay
 fun TunnelScreen(
     profile: ServerProfile?,
     resolvers: List<String>,
+    candidateCount: Int,
+    candidateSourceName: String,
     settings: AppSettings,
     telemetry: Telemetry,
     rxHistory: List<Long>,
@@ -351,14 +353,15 @@ fun TunnelScreen(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = if (telemetry.isConnected) {
-                        "$uptime  ·  ${telemetry.activeResolver.ifBlank { resolvers.firstOrNull().orEmpty() }}  ·  ${telemetry.effectiveMaxDown}B"
+                        val bak = if (telemetry.standbyResolvers > 0) " (+${telemetry.standbyResolvers} bak)" else ""
+                        "$uptime  ·  ${telemetry.activeResolver.ifBlank { resolvers.firstOrNull().orEmpty() }}$bak"
                     } else if (telemetry.isBusy) {
-                        "${stateLabel.lowercase().replaceFirstChar { it.uppercase() }} via ${resolvers.size} resolver(s)…"
+                        "${stateLabel.lowercase().replaceFirstChar { it.uppercase() }} across $candidateCount candidate(s)…"
                     } else {
-                        "${resolvers.size} resolver(s) ready  ·  ${settings.tunnelMode.label} · ${activePreset}"
+                        "$candidateCount IPs ($candidateSourceName) · ${settings.poolMode.label}"
                     },
                     color = SignalColors.TextSecondary,
-                    fontSize = 12.sp,
+                    fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
