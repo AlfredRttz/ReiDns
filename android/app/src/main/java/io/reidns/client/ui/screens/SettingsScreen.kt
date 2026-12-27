@@ -120,6 +120,37 @@ fun SettingsScreen(
             )
         }
 
+        // Split Tunneling quick card (prominent at top of Settings)
+        BentoCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenSplitTunnel() },
+            borderColor = SignalColors.Coffee.copy(alpha = 0.45f)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    SectionLabel("SPLIT TUNNELING (PER-APP)")
+                    Spacer(Modifier.height(2.dp))
+                    Text(
+                        "${settings.splitMode.label} · ${settings.splitApps.size} app(s)",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SignalColors.TextPrimary
+                    )
+                    Text(
+                        "Choose Only Selected or Bypass Selected apps",
+                        fontSize = 11.sp,
+                        color = SignalColors.TextSecondary
+                    )
+                }
+                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = SignalColors.Coffee)
+            }
+        }
+
         // Local Proxy Ports
         BentoCard(modifier = Modifier.fillMaxWidth()) {
             SectionLabel("LOCAL PROXY PORTS")
@@ -312,26 +343,6 @@ fun SettingsScreen(
             }
             ToggleRow("Resume on device boot", settings.startOnBoot) { v ->
                 onUpdate { s -> s.copy(startOnBoot = v) }
-            }
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { onOpenSplitTunnel() }
-                    .padding(vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column {
-                    Text("Split Tunneling (Per-App)", fontSize = 14.sp, color = SignalColors.TextPrimary)
-                    Text(
-                        "${settings.splitMode.label} · ${settings.splitApps.size} app(s)",
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        color = SignalColors.TextSecondary
-                    )
-                }
-                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = SignalColors.TextSecondary)
             }
         }
 

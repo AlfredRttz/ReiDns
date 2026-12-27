@@ -507,16 +507,35 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val pm = app.packageManager
                 val self = app.packageName
                 val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
-                val resolved = pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
-                resolved
-                    .mapNotNull { ri ->
+                val launcherPkgs = pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+                    .mapNotNull { it.activityInfo?.packageName }
+                    .toSet()
+                val allInfos = runCatching { pm.getInstalledApplications(PackageManager.GET_META_DATA) }
+                    .getOrDefault(emptyList())
+                val source = if (allInfos.isNotEmpty()) {
+                    allInfos.mapNotNull { info ->
+                        val pkg = info.packageName ?: return@mapNotNull null
+                        if (pkg == self) return@mapNotNull null
+                        val isLauncher = pkg in launcherPkgs
+                        val isUpdatedSys = (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                        val isStrictSys = (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0 && !isUpdatedSys && !isLauncher
+                        val label = runCatching { pm.getApplicationLabel(info).toString() }
+                            .getOrDefault(pkg)
+                            .ifBlank { pkg }
+                        AppEntry(pkg, label, isStrictSys)
+                    }
+                } else {
+                    pm.queryIntentActivities(intent, PackageManager.MATCH_ALL).mapNotNull { ri ->
                         val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
                         if (pkg == self) return@mapNotNull null
                         val info = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
-                        val isSys = info != null && (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                        val isUpdatedSys = info != null && (info.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) != 0
+                        val isSys = info != null && (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0 && !isUpdatedSys
                         val label = ri.loadLabel(pm)?.toString().orEmpty().ifBlank { pkg }
                         AppEntry(pkg, label, isSys)
                     }
+                }
+                source
                     .distinctBy { it.packageName }
                     .sortedBy { it.label.lowercase() }
             }

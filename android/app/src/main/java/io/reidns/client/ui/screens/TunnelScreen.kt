@@ -30,7 +30,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -101,6 +103,7 @@ fun TunnelScreen(
     onRunHealthCheck: () -> Unit,
     onModeChange: (TunnelMode) -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenSplitTunnel: () -> Unit,
     onOpenProfiles: () -> Unit,
     onOpenResolvers: () -> Unit,
     onImportResolversFile: () -> Unit,
@@ -558,6 +561,56 @@ fun TunnelScreen(
                         )
                     }
                 }
+            }
+        }
+
+        // Split Tunnel quick-access card (Select App / Bypass Selected)
+        BentoCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onOpenSplitTunnel() },
+            borderColor = if (settings.splitMode != io.reidns.client.model.SplitMode.ALL) {
+                SignalColors.Coffee.copy(alpha = 0.5f)
+            } else {
+                SignalColors.Border
+            }
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        Icons.Rounded.CallSplit,
+                        contentDescription = null,
+                        tint = SignalColors.Coffee,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column {
+                        Text(
+                            "Split Tunneling",
+                            color = SignalColors.TextPrimary,
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = when (settings.splitMode) {
+                                io.reidns.client.model.SplitMode.ALL -> "All Apps · Tap to bypass or select apps"
+                                io.reidns.client.model.SplitMode.BYPASS -> "Bypass Selected · ${settings.splitApps.size} app(s)"
+                                io.reidns.client.model.SplitMode.ONLY -> "Only Selected · ${settings.splitApps.size} app(s)"
+                            },
+                            color = SignalColors.TextSecondary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = SignalColors.TextSecondary)
             }
         }
 

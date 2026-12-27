@@ -92,6 +92,7 @@ class MainActivity : ComponentActivity() {
 private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
     var tab by remember { mutableStateOf(Tab.TUNNEL) }
     var subPage by remember { mutableStateOf(SubPage.NONE) }
+    var splitBackTarget by remember { mutableStateOf(SubPage.NONE) }
 
     val profiles by vm.profiles.collectAsState()
     val activeProfileId by vm.activeProfileId.collectAsState()
@@ -220,7 +221,10 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                     certSha256 = vm.certSha256,
                     onUpdate = vm::updateSettings,
                     onApplyPreset = vm::applyPreset,
-                    onOpenSplitTunnel = { subPage = SubPage.SPLIT_TUNNEL },
+                    onOpenSplitTunnel = {
+                        splitBackTarget = SubPage.SETTINGS
+                        subPage = SubPage.SPLIT_TUNNEL
+                    },
                     onExportBackup = vm::exportBackup,
                     onImportBackup = vm::importBackup,
                     onBack = { subPage = SubPage.NONE }
@@ -228,9 +232,11 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                 SubPage.SPLIT_TUNNEL -> SplitTunnelScreen(
                     settings = settings,
                     apps = apps,
+                    connected = telemetry.isConnected || telemetry.isBusy,
                     onLoadApps = vm::loadInstalledApps,
                     onUpdate = vm::updateSettings,
-                    onBack = { subPage = SubPage.SETTINGS }
+                    onApplyReconnect = vm::reconnectTunnel,
+                    onBack = { subPage = splitBackTarget }
                 )
                 SubPage.NONE -> when (tab) {
                     Tab.TUNNEL -> TunnelScreen(
@@ -249,6 +255,10 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                         onRunHealthCheck = vm::runSelfTest,
                         onModeChange = { mode -> vm.updateSettings { it.copy(tunnelMode = mode) } },
                         onOpenSettings = { subPage = SubPage.SETTINGS },
+                        onOpenSplitTunnel = {
+                            splitBackTarget = SubPage.NONE
+                            subPage = SubPage.SPLIT_TUNNEL
+                        },
                         onOpenProfiles = { tab = Tab.PROFILES },
                         onOpenResolvers = { tab = Tab.RESOLVERS },
                         onImportResolversFile = { resolverFilePicker.launch(arrayOf("text/*", "*/*")) },

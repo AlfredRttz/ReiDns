@@ -194,8 +194,11 @@ class ReiDnsService : VpnService() {
                         }
                     }
                     SplitMode.ONLY -> {
-                        for (pkg in settings.splitApps) {
-                            if (pkg != packageName) {
+                        val allowed = settings.splitApps.filter { it != packageName }
+                        if (allowed.isEmpty()) {
+                            runCatching { builder.addDisallowedApplication(packageName) }
+                        } else {
+                            for (pkg in allowed) {
                                 runCatching { builder.addAllowedApplication(pkg) }
                             }
                         }
