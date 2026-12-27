@@ -1,6 +1,7 @@
 package io.reidns.client
 
 import android.Manifest
+import android.app.Activity
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
@@ -116,7 +117,7 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
     val vpnLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { res ->
-        if (res.resultCode == ComponentActivity.RESULT_OK) {
+        if (res.resultCode == Activity.RESULT_OK) {
             vm.startTunnel()
         } else {
             Toast.makeText(activity, "VPN permission denied", Toast.LENGTH_SHORT).show()
