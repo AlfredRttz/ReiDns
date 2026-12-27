@@ -1,0 +1,2 @@
+-keep class io.reidns.client.nativebridge.ReiDnsNative { *; }
+-keep class io.reidns.client.service.ReiDnsService { *; }

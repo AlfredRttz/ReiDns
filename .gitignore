@@ -1,5 +1,14 @@
 target/
 dist/
+dist-linux/
+dist-windows/
+dist-apk/
 *.key
 server.toml
 .DS_Store
+android/.gradle/
+android/local.properties
+android/app/build/
+android/build/
+android/app/src/main/jniLibs/
+

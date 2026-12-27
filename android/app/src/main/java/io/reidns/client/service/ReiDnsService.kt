@@ -1,0 +1,304 @@
+package io.reidns.client.service
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.VpnService
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import androidx.core.app.NotificationCompat
+import io.reidns.client.MainActivity
+import io.reidns.client.R
+import io.reidns.client.ReiDnsApp
+import io.reidns.client.model.SplitMode
+import io.reidns.client.model.TunnelMode
+import io.reidns.client.model.formatRate
+import io.reidns.client.nativebridge.ReiDnsNative
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import org.json.JSONObject
+
+class ReiDnsService : VpnService() {
+    companion object {
+        const val ACTION_START = "io.reidns.client.ACTION_START"
+        const val ACTION_STOP = "io.reidns.client.ACTION_STOP"
+        private const val CHANNEL_ID = "reidns_tunnel"
+        private const val NOTIF_ID = 4401
+
+        @Volatile
+        var isServiceRunning: Boolean = false
+            private set
+
+        fun start(context: Context) {
+            val intent = Intent(context, ReiDnsService::class.java).apply {
+                action = ACTION_START
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                context.startForegroundService(intent)
+            } else {
+                context.startService(intent)
+            }
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, ReiDnsService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+    }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var monitorJob: Job? = null
+    private var tunPfd: ParcelFileDescriptor? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createChannel()
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val app = application as ReiDnsApp
+        val repo = app.repo
+
+        when (intent?.action) {
+            ACTION_STOP -> {
+                repo.saveSettings(repo.loadSettings().copy(shouldAutoResume = false))
+                stopEngine()
+                stopSelf()
+                return START_NOT_STICKY
+            }
+            null -> {
+                if (!repo.loadSettings().shouldAutoResume) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+            }
+        }
+
+        val profiles = repo.loadProfiles()
+        val activeId = repo.loadActiveProfileId()
+        val profile = profiles.firstOrNull { it.id == activeId } ?: profiles.firstOrNull()
+        if (profile == null) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        val settings = repo.loadSettings()
+        val resolvers = repo.loadActiveResolvers()
+        repo.saveSettings(settings.copy(shouldAutoResume = true))
+
+        promoteForeground(buildNotification("Starting ReiDns…", profile.name))
+
+        scope.launch {
+            stopEngineOnly()
+            if (!ReiDnsNative.loaded) {
+                updateNotification("Native core unavailable", ReiDnsNative.loadError)
+                stopSelf()
+                return@launch
+            }
+
+            var tunFd = -1
+            if (settings.tunnelMode == TunnelMode.VPN) {
+                val builder = Builder()
+                    .setSession("ReiDns")
+                    .setMtu(settings.tunMtu)
+                    .addAddress("10.77.0.2", 30)
+                    .addRoute("0.0.0.0", 0)
+                    .addDnsServer("10.77.0.1")
+
+                if (settings.enableIpv6) {
+                    runCatching {
+                        builder.addAddress("fd77::2", 126)
+                        builder.addRoute("::", 0)
+                    }
+                }
+
+                when (settings.splitMode) {
+                    SplitMode.ALL -> {
+                        runCatching { builder.addDisallowedApplication(packageName) }
+                    }
+                    SplitMode.BYPASS -> {
+                        runCatching { builder.addDisallowedApplication(packageName) }
+                        for (pkg in settings.splitApps) {
+                            if (pkg != packageName) {
+                                runCatching { builder.addDisallowedApplication(pkg) }
+                            }
+                        }
+                    }
+                    SplitMode.ONLY -> {
+                        for (pkg in settings.splitApps) {
+                            if (pkg != packageName) {
+                                runCatching { builder.addAllowedApplication(pkg) }
+                            }
+                        }
+                    }
+                }
+
+                val pfd = runCatching { builder.establish() }.getOrNull()
+                if (pfd == null) {
+                    updateNotification("VPN permission required", "Open ReiDns and grant VPN access")
+                    stopSelf()
+                    return@launch
+                }
+                tunFd = pfd.detachFd()
+                tunPfd = null
+            }
+
+            val cfgJson = repo.buildEngineConfigJson(profile, resolvers, settings)
+            val vpnObj: VpnService? = if (tunFd >= 0) this@ReiDnsService else null
+            val rc = ReiDnsNative.nativeStart(cfgJson, tunFd, vpnObj)
+            if (rc != 0) {
+                updateNotification("Start failed", "Check logs in ReiDns")
+                isServiceRunning = false
+                stopSelf()
+                return@launch
+            }
+            isServiceRunning = true
+            startMonitorLoop(profile.name, settings.tunnelMode)
+        }
+
+        return START_STICKY
+    }
+
+    private fun startMonitorLoop(profileName: String, mode: TunnelMode) {
+        monitorJob?.cancel()
+        monitorJob = scope.launch {
+            while (isActive && ReiDnsNative.loaded && ReiDnsNative.nativeIsRunning()) {
+                val raw = ReiDnsNative.nativeGetStatusJson()
+                val obj = runCatching { JSONObject(raw) }.getOrNull()
+                if (obj != null) {
+                    val state = obj.optString("state", "idle")
+                    val carrier = obj.optString("active_carrier", "")
+                    val rtt = obj.optInt("rtt_ms", 0)
+                    val rxBps = obj.optLong("rx_bps", 0L)
+                    val txBps = obj.optLong("tx_bps", 0L)
+                    val title = when (state) {
+                        "connected" -> {
+                            val parts = buildList {
+                                add("ReiDns · ${mode.label}")
+                                if (carrier.isNotBlank()) add(carrier)
+                                if (rtt > 0) add("${rtt}ms")
+                            }
+                            parts.joinToString(" · ")
+                        }
+                        "probing" -> "Probing DNS carriers…"
+                        "handshaking" -> "Handshaking…"
+                        "reconnecting" -> "Reconnecting…"
+                        else -> "ReiDns · $state"
+                    }
+                    val detail = if (state == "connected") {
+                        "↓ ${formatRate(rxBps)}  ↑ ${formatRate(txBps)}  ·  $profileName"
+                    } else {
+                        profileName
+                    }
+                    updateNotification(title, detail)
+                }
+                delay(1500L)
+            }
+        }
+    }
+
+    private fun stopEngineOnly() {
+        monitorJob?.cancel()
+        monitorJob = null
+        if (ReiDnsNative.loaded) {
+            runCatching { ReiDnsNative.nativeStop() }
+        }
+        runCatching { tunPfd?.close() }
+        tunPfd = null
+        isServiceRunning = false
+    }
+
+    private fun stopEngine() {
+        stopEngineOnly()
+        stopForeground(STOP_FOREGROUND_REMOVE)
+    }
+
+    override fun onRevoke() {
+        val app = application as ReiDnsApp
+        app.repo.saveSettings(app.repo.loadSettings().copy(shouldAutoResume = false))
+        stopEngine()
+        stopSelf()
+        super.onRevoke()
+    }
+
+    override fun onDestroy() {
+        stopEngine()
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun createChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val nm = getSystemService(NotificationManager::class.java)
+            val ch = NotificationChannel(
+                CHANNEL_ID,
+                "ReiDns Tunnel",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                setShowBadge(false)
+                description = "Ongoing encrypted DNS tunnel status"
+            }
+            nm.createNotificationChannel(ch)
+        }
+    }
+
+    private fun promoteForeground(notification: Notification) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            startForeground(
+                NOTIF_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            )
+        } else {
+            startForeground(NOTIF_ID, notification)
+        }
+    }
+
+    private fun updateNotification(title: String, text: String) {
+        val nm = getSystemService(NotificationManager::class.java)
+        nm.notify(NOTIF_ID, buildNotification(title, text))
+    }
+
+    private fun buildNotification(title: String, text: String): Notification {
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPi = PendingIntent.getActivity(
+            this,
+            0,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val stopIntent = Intent(this, ReiDnsService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPi = PendingIntent.getService(
+            this,
+            1,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_stat_reidns)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setContentIntent(openPi)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setColor(0xFF10E5A5.toInt())
+            .addAction(0, "Disconnect", stopPi)
+            .build()
+    }
+}

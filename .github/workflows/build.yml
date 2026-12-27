@@ -1,4 +1,4 @@
-name: Build & Test ReiDns (Linux Static musl)
+name: Build & Release ReiDns (Server, Client CLI & Android APKs)
 
 on:
   workflow_dispatch:
@@ -18,10 +18,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked || cargo test --workspace
-      - name: Build release & run loopback carrier matrix (0% and 10% loss)
+      - name: Check Android JNI feature compilation
+        run: cargo check -p reidns-client --lib --features android
+      - name: Build release & run loopback carrier + client proxy matrix
         run: |
           set -euo pipefail
-          cargo build --release -p reidns-server -p reidns-bench
+          cargo build --release -p reidns-server -p reidns-bench -p reidns-client --bin reidns-client
           TMP=$(mktemp -d)
           ./target/release/reidns-server init --domain t.reidns.local --listen 127.0.0.1:15353 --config "$TMP/server.toml" --key "$TMP/server.key" --ipv4 127.0.0.1
           sed -i 's/allow_private_targets = false/allow_private_targets = true/' "$TMP/server.toml"
@@ -31,6 +33,7 @@ jobs:
           sleep 1
           ./target/release/reidns-bench --server 127.0.0.1:15353 --uri "$URI" --bytes 65536 --loss 0.0 --pipeline 8
           ./target/release/reidns-bench --server 127.0.0.1:15353 --uri "$URI" --bytes 32768 --loss 0.10 --carriers txt,null,svcb --pipeline 8
+          ./target/release/reidns-client probe --uri "$URI" --resolvers 127.0.0.1:15353 --carriers txt,svcb,null,https,aaaa,a,cname
           kill "$SPID" 2>/dev/null || true
           wait "$SPID" 2>/dev/null || true
           rm -rf "$TMP"
@@ -52,32 +55,176 @@ jobs:
       - name: Build x86_64 & aarch64 static musl binaries
         run: |
           set -euo pipefail
-          mkdir -p dist
+          mkdir -p dist-linux
           cargo build --release --target x86_64-unknown-linux-musl -p reidns-server -p reidns-bench
+          cargo build --release --target x86_64-unknown-linux-musl -p reidns-client --bin reidns-client
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc \
             cargo build --release --target aarch64-unknown-linux-musl -p reidns-server
-          cp target/x86_64-unknown-linux-musl/release/reidns-server dist/reidns-server-linux-x86_64
-          cp target/x86_64-unknown-linux-musl/release/reidns-bench dist/reidns-bench-linux-x86_64
-          cp target/aarch64-unknown-linux-musl/release/reidns-server dist/reidns-server-linux-aarch64
-          cd dist
-          sha256sum * | sort -k2 > SHA256SUMS.txt
-          ls -lh
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=aarch64-linux-gnu-gcc \
+            cargo build --release --target aarch64-unknown-linux-musl -p reidns-client --bin reidns-client
+          cp target/x86_64-unknown-linux-musl/release/reidns-server dist-linux/reidns-server-linux-x86_64
+          cp target/x86_64-unknown-linux-musl/release/reidns-bench dist-linux/reidns-bench-linux-x86_64
+          cp target/x86_64-unknown-linux-musl/release/reidns-client dist-linux/reidns-client-linux-x86_64
+          cp target/aarch64-unknown-linux-musl/release/reidns-server dist-linux/reidns-server-linux-aarch64
+          cp target/aarch64-unknown-linux-musl/release/reidns-client dist-linux/reidns-client-linux-aarch64
+          ls -lh dist-linux/
       - uses: actions/upload-artifact@v4
         with:
           name: reidns-linux
-          path: dist/*
+          path: dist-linux/*
+          retention-days: 30
+
+  build-windows:
+    name: Build Windows x86_64 Client CLI
+    runs-on: windows-latest
+    needs: test-and-bench
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build static CRT reidns-client.exe
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: |
+          cargo build --release -p reidns-client --bin reidns-client
+          New-Item -ItemType Directory -Force -Path dist-windows | Out-Null
+          Copy-Item target/release/reidns-client.exe dist-windows/reidns-client-windows-x86_64.exe
+          Get-ChildItem dist-windows/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reidns-windows
+          path: dist-windows/*
+          retention-days: 30
+
+  build-android-libs:
+    name: Build Android JNI libreidns.so (3 ABIs)
+    runs-on: ubuntu-latest
+    needs: test-and-bench
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      - name: Setup Android NDK r27c
+        uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+      - name: Compile libreidns.so for arm64-v8a, armeabi-v7a, x86_64
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p jniLibs/arm64-v8a jniLibs/armeabi-v7a jniLibs/x86_64
+
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export CC_aarch64_linux_android="$TOOLCHAIN/aarch64-linux-android24-clang"
+          export AR_aarch64_linux_android="$TOOLCHAIN/llvm-ar"
+          cargo build --release -p reidns-client --lib --features android --target aarch64-linux-android
+          cp target/aarch64-linux-android/release/libreidns.so jniLibs/arm64-v8a/libreidns.so
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded jniLibs/arm64-v8a/libreidns.so || true
+
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export CC_armv7_linux_androideabi="$TOOLCHAIN/armv7a-linux-androideabi24-clang"
+          export AR_armv7_linux_androideabi="$TOOLCHAIN/llvm-ar"
+          cargo build --release -p reidns-client --lib --features android --target armv7-linux-androideabi
+          cp target/armv7-linux-androideabi/release/libreidns.so jniLibs/armeabi-v7a/libreidns.so
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded jniLibs/armeabi-v7a/libreidns.so || true
+
+          export CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER="$TOOLCHAIN/x86_64-linux-android24-clang"
+          export CC_x86_64_linux_android="$TOOLCHAIN/x86_64-linux-android24-clang"
+          export AR_x86_64_linux_android="$TOOLCHAIN/llvm-ar"
+          cargo build --release -p reidns-client --lib --features android --target x86_64-linux-android
+          cp target/x86_64-linux-android/release/libreidns.so jniLibs/x86_64/libreidns.so
+          "$TOOLCHAIN/llvm-strip" --strip-unneeded jniLibs/x86_64/libreidns.so || true
+
+          ls -lh jniLibs/*/libreidns.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reidns-jnilibs
+          path: jniLibs
+          retention-days: 30
+
+  build-android-apk:
+    name: Build Android APKs (arm64-v8a, armeabi-v7a, universal)
+    runs-on: ubuntu-latest
+    needs: build-android-libs
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: reidns-jnilibs
+          path: android/app/src/main/jniLibs
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Configure optional release keystore
+        id: ks
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
+        run: |
+          if [ -n "${SIGNING_KEYSTORE_B64:-}" ]; then
+            echo "$SIGNING_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/reidns-release.jks"
+            echo "path=$RUNNER_TEMP/reidns-release.jks" >> "$GITHUB_OUTPUT"
+          else
+            echo "path=" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Assemble APKs
+        working-directory: android
+        env:
+          REIDNS_KEYSTORE_PATH: ${{ steps.ks.outputs.path }}
+          REIDNS_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
+          REIDNS_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          REIDNS_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p ../dist-apk
+
+          gradle --no-daemon assembleRelease -PreidnsAbi=arm64-v8a -PreidnsVersionCode="${GITHUB_RUN_NUMBER}"
+          cp app/build/outputs/apk/release/app-release.apk ../dist-apk/ReiDns-arm64-v8a.apk
+
+          gradle --no-daemon assembleRelease -PreidnsAbi=armeabi-v7a -PreidnsVersionCode="${GITHUB_RUN_NUMBER}"
+          cp app/build/outputs/apk/release/app-release.apk ../dist-apk/ReiDns-armeabi-v7a.apk
+
+          gradle --no-daemon assembleRelease -PreidnsAbi=all -PreidnsVersionCode="${GITHUB_RUN_NUMBER}"
+          cp app/build/outputs/apk/release/app-release.apk ../dist-apk/ReiDns-universal.apk
+
+          ls -lh ../dist-apk/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reidns-apks
+          path: dist-apk/*
           retention-days: 30
 
   release:
-    name: Publish GitHub Release
+    name: Publish Multi-Platform Release
     runs-on: ubuntu-latest
-    needs: build-linux
+    needs: [build-linux, build-windows, build-android-apk]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
           name: reidns-linux
           path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: reidns-windows
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: reidns-apks
+          path: dist
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum * | sort -k2 > SHA256SUMS.txt
+          ls -lh
       - name: Publish Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -86,4 +233,4 @@ jobs:
           TAG="reidns-b${GITHUB_RUN_NUMBER}"
           gh release create "$TAG" dist/* \
             --title "ReiDns v${VER} - Build #${GITHUB_RUN_NUMBER}" \
-            --notes "ReiDns v${VER}: original Rust DNS tunnel server (static musl Linux x86_64 & aarch64, multi-carrier TXT/NULL/SVCB/HTTPS/AAAA/A/CNAME, adaptive Cauchy Reed-Solomon FEC, SACK ARQ, LZ4, Ed25519+X25519+ChaCha20-Poly1305)."
+            --notes "ReiDns v${VER}: original Rust DNS tunnel suite — Android APKs (VPN TUN via in-process smoltcp + SOCKS5/HTTP proxy + Resolver Lab + Split Tunneling), Linux/Windows CLI clients, and static musl Linux server."

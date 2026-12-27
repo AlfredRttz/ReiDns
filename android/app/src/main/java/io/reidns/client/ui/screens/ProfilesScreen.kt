@@ -1,0 +1,293 @@
+package io.reidns.client.ui.screens
+
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.reidns.client.model.ALL_CARRIERS
+import io.reidns.client.model.ServerProfile
+import io.reidns.client.ui.components.BentoCard
+import io.reidns.client.ui.components.SignalBadge
+import io.reidns.client.ui.theme.SignalColors
+
+@Composable
+fun ProfilesScreen(
+    profiles: List<ServerProfile>,
+    activeProfileId: String?,
+    onSelect: (String) -> Unit,
+    onImportUri: (String, String?) -> Result<ServerProfile>,
+    onSaveManual: (String?, String, String, String, String, String, String) -> Result<ServerProfile>,
+    onDelete: (String) -> Unit
+) {
+    val ctx = LocalContext.current
+    var showImportDialog by remember { mutableStateOf(false) }
+    var editingProfile by remember { mutableStateOf<ServerProfile?>(null) }
+    var showManualDialog by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 16.dp, vertical = 12.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Profiles", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = { showImportDialog = true },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, SignalColors.BorderBright)
+                ) {
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("URI", fontSize = 12.sp)
+                }
+                Button(
+                    onClick = {
+                        editingProfile = null
+                        showManualDialog = true
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = SignalColors.Mint, contentColor = SignalColors.Void)
+                ) {
+                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("New", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        if (profiles.isEmpty()) {
+            BentoCard(modifier = Modifier.fillMaxWidth()) {
+                Text("No ReiDns profiles yet", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SignalColors.TextPrimary)
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Deploy reidns-server on your VPS, copy the generated reidns:// URI, and tap URI above to import it.",
+                    color = SignalColors.TextSecondary,
+                    fontSize = 13.sp
+                )
+            }
+        } else {
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(profiles, key = { it.id }) { p ->
+                    val isActive = p.id == activeProfileId
+                    BentoCard(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onSelect(p.id) },
+                        borderColor = if (isActive) SignalColors.Mint.copy(alpha = 0.6f) else SignalColors.Border
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                if (isActive) {
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = "Active", tint = SignalColors.Mint, modifier = Modifier.size(18.dp))
+                                }
+                                Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SignalColors.TextPrimary)
+                            }
+                            Row {
+                                IconButton(onClick = { copyText(ctx, "URI", p.uri) }, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy", tint = SignalColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        editingProfile = p
+                                        showManualDialog = true
+                                    },
+                                    modifier = Modifier.size(34.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Edit, contentDescription = "Edit", tint = SignalColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(onClick = { onDelete(p.id) }, modifier = Modifier.size(34.dp)) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "Delete", tint = SignalColors.Coral, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            text = p.domains.joinToString(", "),
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 12.sp,
+                            color = SignalColors.TextSecondary
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            SignalBadge(p.carrier.uppercase(), SignalColors.Ice)
+                            SignalBadge(p.encoding.uppercase(), SignalColors.TextSecondary)
+                            SignalBadge(p.mode.uppercase(), if (p.mode == "stealth") SignalColors.Amber else SignalColors.Mint)
+                            if (p.fingerprint.isNotBlank()) {
+                                SignalBadge("#${p.fingerprint}", SignalColors.TextMuted)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showImportDialog) {
+        var uriText by remember { mutableStateOf("") }
+        var nameText by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showImportDialog = false },
+            containerColor = SignalColors.Card,
+            title = { Text("Import reidns:// URI") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = nameText,
+                        onValueChange = { nameText = it },
+                        label = { Text("Label (optional)") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = uriText,
+                        onValueChange = { uriText = it },
+                        label = { Text("reidns://...") },
+                        minLines = 3,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    TextButton(onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                        if (clip.isNotBlank()) uriText = clip
+                    }) {
+                        Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Paste from clipboard")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onImportUri(uriText, nameText)
+                        .onSuccess {
+                            showImportDialog = false
+                            Toast.makeText(ctx, "Imported ${it.name}", Toast.LENGTH_SHORT).show()
+                        }
+                        .onFailure {
+                            Toast.makeText(ctx, it.message ?: "Invalid URI", Toast.LENGTH_LONG).show()
+                        }
+                }) {
+                    Text("Import")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showImportDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showManualDialog) {
+        val existing = editingProfile
+        var name by remember(existing) { mutableStateOf(existing?.name.orEmpty()) }
+        var pubkey by remember(existing) { mutableStateOf(existing?.pubkeyB64.orEmpty()) }
+        var domains by remember(existing) { mutableStateOf(existing?.domains?.joinToString(", ").orEmpty()) }
+        var carrier by remember(existing) { mutableStateOf(existing?.carrier ?: "auto") }
+        var encoding by remember(existing) { mutableStateOf(existing?.encoding ?: "base36") }
+        var mode by remember(existing) { mutableStateOf(existing?.mode ?: "speed") }
+
+        AlertDialog(
+            onDismissRequest = { showManualDialog = false },
+            containerColor = SignalColors.Card,
+            title = { Text(if (existing == null) "New Profile" else "Edit Profile") },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = domains, onValueChange = { domains = it }, label = { Text("Domain(s), comma-separated") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = pubkey, onValueChange = { pubkey = it }, label = { Text("Server Ed25519 Pubkey (base64url)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Text("Carrier", fontSize = 11.sp, color = SignalColors.TextSecondary)
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        (listOf("auto") + ALL_CARRIERS.take(3)).forEach { c ->
+                            FilterChip(selected = carrier == c, onClick = { carrier = c }, label = { Text(c.uppercase(), fontSize = 10.sp) })
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        ALL_CARRIERS.drop(3).forEach { c ->
+                            FilterChip(selected = carrier == c, onClick = { carrier = c }, label = { Text(c.uppercase(), fontSize = 10.sp) })
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        listOf("base36", "base32").forEach { e ->
+                            FilterChip(selected = encoding == e, onClick = { encoding = e }, label = { Text(e.uppercase(), fontSize = 10.sp) })
+                        }
+                        listOf("speed", "stealth").forEach { m ->
+                            FilterChip(selected = mode == m, onClick = { mode = m }, label = { Text(m.uppercase(), fontSize = 10.sp) })
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    onSaveManual(existing?.id, name, pubkey, domains, carrier, encoding, mode)
+                        .onSuccess { showManualDialog = false }
+                        .onFailure { Toast.makeText(ctx, it.message ?: "Error", Toast.LENGTH_LONG).show() }
+                }) { Text("Save") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showManualDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+}

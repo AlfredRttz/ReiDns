@@ -4,6 +4,7 @@ members = [
     "crates/reidns-proto",
     "crates/reidns-server",
     "crates/reidns-bench",
+    "crates/reidns-client",
 ]
 
 [workspace.package]

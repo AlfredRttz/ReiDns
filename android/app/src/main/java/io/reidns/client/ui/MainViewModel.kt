@@ -1,0 +1,465 @@
+package io.reidns.client.ui
+
+import android.app.Application
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import io.reidns.client.ReiDnsApp
+import io.reidns.client.model.ALL_CARRIERS
+import io.reidns.client.model.AppEntry
+import io.reidns.client.model.AppSettings
+import io.reidns.client.model.CarrierProbe
+import io.reidns.client.model.DEFAULT_PUBLIC_RESOLVERS
+import io.reidns.client.model.LogItem
+import io.reidns.client.model.ProbeResult
+import io.reidns.client.model.ServerProfile
+import io.reidns.client.model.Telemetry
+import io.reidns.client.nativebridge.ReiDnsNative
+import io.reidns.client.service.ReiDnsService
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+class MainViewModel(application: Application) : AndroidViewModel(application) {
+    private val repo = (application as ReiDnsApp).repo
+
+    private val _profiles = MutableStateFlow(repo.loadProfiles())
+    val profiles: StateFlow<List<ServerProfile>> = _profiles.asStateFlow()
+
+    private val _activeProfileId = MutableStateFlow(
+        repo.loadActiveProfileId() ?: _profiles.value.firstOrNull()?.id
+    )
+    val activeProfileId: StateFlow<String?> = _activeProfileId.asStateFlow()
+
+    private val _activeResolvers = MutableStateFlow(repo.loadActiveResolvers())
+    val activeResolvers: StateFlow<List<String>> = _activeResolvers.asStateFlow()
+
+    private val _candidateResolvers = MutableStateFlow(repo.loadCandidateResolvers())
+    val candidateResolvers: StateFlow<List<String>> = _candidateResolvers.asStateFlow()
+
+    private val _settings = MutableStateFlow(repo.loadSettings())
+    val settings: StateFlow<AppSettings> = _settings.asStateFlow()
+
+    private val _telemetry = MutableStateFlow(Telemetry())
+    val telemetry: StateFlow<Telemetry> = _telemetry.asStateFlow()
+
+    private val _rxHistory = MutableStateFlow(List(28) { 0L })
+    val rxHistory: StateFlow<List<Long>> = _rxHistory.asStateFlow()
+
+    private val _txHistory = MutableStateFlow(List(28) { 0L })
+    val txHistory: StateFlow<List<Long>> = _txHistory.asStateFlow()
+
+    private val _logs = MutableStateFlow<List<LogItem>>(emptyList())
+    val logs: StateFlow<List<LogItem>> = _logs.asStateFlow()
+
+    private val _probeResults = MutableStateFlow<List<ProbeResult>>(emptyList())
+    val probeResults: StateFlow<List<ProbeResult>> = _probeResults.asStateFlow()
+
+    private val _probing = MutableStateFlow(false)
+    val probing: StateFlow<Boolean> = _probing.asStateFlow()
+
+    private val _probeError = MutableStateFlow<String?>(null)
+    val probeError: StateFlow<String?> = _probeError.asStateFlow()
+
+    private val _selectedProbeCarriers = MutableStateFlow(setOf("txt", "svcb", "null", "https"))
+    val selectedProbeCarriers: StateFlow<Set<String>> = _selectedProbeCarriers.asStateFlow()
+
+    private val _installedApps = MutableStateFlow<List<AppEntry>>(emptyList())
+    val installedApps: StateFlow<List<AppEntry>> = _installedApps.asStateFlow()
+
+    private val _nativeVersion = MutableStateFlow(
+        if (ReiDnsNative.loaded) runCatching { ReiDnsNative.nativeVersion() }.getOrDefault("0.1.0")
+        else "unavailable"
+    )
+    val nativeVersion: StateFlow<String> = _nativeVersion.asStateFlow()
+
+    private var lastLogId = 0L
+    private var probeJob: Job? = null
+
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                if (ReiDnsNative.loaded) {
+                    val statusRaw = ReiDnsNative.nativeGetStatusJson()
+                    val t = parseTelemetry(statusRaw)
+                    _telemetry.value = t
+                    _rxHistory.value = (_rxHistory.value.drop(1) + t.rxBps)
+                    _txHistory.value = (_txHistory.value.drop(1) + t.txBps)
+
+                    val logsRaw = ReiDnsNative.nativeGetLogsJson(lastLogId)
+                    val newItems = parseLogs(logsRaw)
+                    if (newItems.isNotEmpty()) {
+                        lastLogId = newItems.last().id
+                        _logs.value = (_logs.value + newItems).takeLast(300)
+                    }
+                }
+                delay(750L)
+            }
+        }
+    }
+
+    fun activeProfile(): ServerProfile? {
+        val id = _activeProfileId.value
+        return _profiles.value.firstOrNull { it.id == id } ?: _profiles.value.firstOrNull()
+    }
+
+    fun selectProfile(id: String) {
+        _activeProfileId.value = id
+        repo.saveActiveProfileId(id)
+    }
+
+    fun importUri(rawUri: String, nameHint: String? = null): Result<ServerProfile> {
+        val trimmed = rawUri.trim()
+        val parsed = if (ReiDnsNative.loaded) {
+            parseUriNative(trimmed)
+        } else {
+            parseUriFallback(trimmed)
+        } ?: return Result.failure(IllegalArgumentException("Invalid reidns:// URI"))
+
+        if (!parsed.optBoolean("valid", false)) {
+            return Result.failure(
+                IllegalArgumentException(parsed.optString("error", "Invalid reidns:// URI"))
+            )
+        }
+        val domArr = parsed.optJSONArray("domains") ?: JSONArray()
+        val domains = List(domArr.length()) { domArr.optString(it) }.filter { it.isNotBlank() }
+        val profile = ServerProfile(
+            id = UUID.randomUUID().toString(),
+            name = nameHint?.takeIf { it.isNotBlank() } ?: domains.firstOrNull() ?: "ReiDns Server",
+            uri = trimmed,
+            domains = domains,
+            pubkeyB64 = parsed.optString("pubkey_b64", ""),
+            fingerprint = parsed.optString("fingerprint", ""),
+            carrier = parsed.optString("carrier", "auto"),
+            encoding = parsed.optString("encoding", "base36"),
+            mode = parsed.optString("mode", "speed")
+        )
+        val updated = _profiles.value + profile
+        _profiles.value = updated
+        repo.saveProfiles(updated)
+        if (_activeProfileId.value == null) {
+            selectProfile(profile.id)
+        }
+        return Result.success(profile)
+    }
+
+    fun saveProfileManual(
+        existingId: String?,
+        name: String,
+        pubkeyB64: String,
+        domainsCsv: String,
+        carrier: String,
+        encoding: String,
+        mode: String
+    ): Result<ServerProfile> {
+        val domains = domainsCsv.split(',', '\n', ' ')
+            .map { it.trim().trim('.').lowercase() }
+            .filter { it.isNotEmpty() }
+        if (domains.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Enter at least one delegated domain"))
+        }
+        val pk = pubkeyB64.trim()
+        if (pk.isEmpty()) {
+            return Result.failure(IllegalArgumentException("Enter the server Ed25519 public key"))
+        }
+        val uri = if (ReiDnsNative.loaded) {
+            val inp = JSONObject().apply {
+                put("pubkey_b64", pk)
+                put("domains", JSONArray(domains))
+                put("carrier", carrier)
+                put("encoding", encoding)
+                put("mode", mode)
+            }.toString()
+            ReiDnsNative.nativeBuildUri(inp)
+        } else {
+            "reidns://$pk@${domains.joinToString(",")}?v=1&mode=$mode&carrier=$carrier&enc=$encoding"
+        }
+        if (uri.isBlank()) {
+            return Result.failure(IllegalArgumentException("Invalid pubkey (must be 32-byte base64url)"))
+        }
+        val summary = if (ReiDnsNative.loaded) parseUriNative(uri) else parseUriFallback(uri)
+        val fp = summary?.optString("fingerprint", "") ?: ""
+        val profile = ServerProfile(
+            id = existingId ?: UUID.randomUUID().toString(),
+            name = name.ifBlank { domains.first() },
+            uri = uri,
+            domains = domains,
+            pubkeyB64 = pk,
+            fingerprint = fp,
+            carrier = carrier,
+            encoding = encoding,
+            mode = mode
+        )
+        val updated = if (existingId != null) {
+            _profiles.value.map { if (it.id == existingId) profile else it }
+        } else {
+            _profiles.value + profile
+        }
+        _profiles.value = updated
+        repo.saveProfiles(updated)
+        if (_activeProfileId.value == null) selectProfile(profile.id)
+        return Result.success(profile)
+    }
+
+    fun deleteProfile(id: String) {
+        val updated = _profiles.value.filterNot { it.id == id }
+        _profiles.value = updated
+        repo.saveProfiles(updated)
+        if (_activeProfileId.value == id) {
+            selectProfile(updated.firstOrNull()?.id ?: "")
+        }
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val updated = transform(_settings.value)
+        _settings.value = updated
+        repo.saveSettings(updated)
+    }
+
+    fun toggleActiveResolver(ip: String) {
+        val cur = _activeResolvers.value.toMutableList()
+        if (cur.contains(ip)) {
+            if (cur.size > 1) cur.remove(ip)
+        } else {
+            cur.add(ip)
+        }
+        _activeResolvers.value = cur
+        repo.saveActiveResolvers(cur)
+    }
+
+    fun setActiveResolvers(list: List<String>) {
+        val clean = list.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (clean.isEmpty()) return
+        _activeResolvers.value = clean
+        repo.saveActiveResolvers(clean)
+    }
+
+    fun addCandidateResolvers(raw: String) {
+        val added = raw.split(',', '\n', ';', ' ')
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+        if (added.isEmpty()) return
+        val merged = (_candidateResolvers.value + added).distinct()
+        _candidateResolvers.value = merged
+        repo.saveCandidateResolvers(merged)
+    }
+
+    fun resetCandidateResolvers() {
+        _candidateResolvers.value = DEFAULT_PUBLIC_RESOLVERS
+        repo.saveCandidateResolvers(DEFAULT_PUBLIC_RESOLVERS)
+    }
+
+    fun toggleProbeCarrier(carrier: String) {
+        val cur = _selectedProbeCarriers.value.toMutableSet()
+        if (cur.contains(carrier)) {
+            if (cur.size > 1) cur.remove(carrier)
+        } else {
+            cur.add(carrier)
+        }
+        _selectedProbeCarriers.value = cur
+    }
+
+    fun runProbeScan() {
+        val profile = activeProfile()
+        if (profile == null) {
+            _probeError.value = "Add a server profile first."
+            return
+        }
+        if (!ReiDnsNative.loaded) {
+            _probeError.value = "Native core not loaded."
+            return
+        }
+        probeJob?.cancel()
+        _probing.value = true
+        _probeError.value = null
+        val candidates = _candidateResolvers.value
+        val carriers = _selectedProbeCarriers.value.filter { it in ALL_CARRIERS }.ifEmpty { listOf("txt") }
+        probeJob = viewModelScope.launch(Dispatchers.IO) {
+            val raw = ReiDnsNative.nativeProbeResolversJson(
+                profile.uri,
+                candidates.joinToString(","),
+                carriers.joinToString(","),
+                1200,
+                16
+            )
+            val parsed = parseProbeResults(raw)
+            _probeResults.value = parsed.first
+            _probeError.value = parsed.second
+            _probing.value = false
+        }
+    }
+
+    fun cancelProbe() {
+        if (ReiDnsNative.loaded) {
+            ReiDnsNative.nativeCancelProbe()
+        }
+        probeJob?.cancel()
+        _probing.value = false
+    }
+
+    fun clearLogs() {
+        if (ReiDnsNative.loaded) {
+            ReiDnsNative.nativeClearLogs()
+        }
+        lastLogId = 0L
+        _logs.value = emptyList()
+    }
+
+    fun startTunnel() {
+        ReiDnsService.start(getApplication())
+    }
+
+    fun stopTunnel() {
+        ReiDnsService.stop(getApplication())
+    }
+
+    fun exportBackup(): String = repo.exportBackupJson()
+
+    fun loadInstalledApps() {
+        if (_installedApps.value.isNotEmpty()) return
+        viewModelScope.launch {
+            val list = withContext(Dispatchers.IO) {
+                val app = getApplication<Application>()
+                val pm = app.packageManager
+                val self = app.packageName
+                val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                val resolved = pm.queryIntentActivities(intent, PackageManager.MATCH_ALL)
+                resolved
+                    .mapNotNull { ri ->
+                        val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+                        if (pkg == self) return@mapNotNull null
+                        val info = runCatching { pm.getApplicationInfo(pkg, 0) }.getOrNull()
+                        val isSys = info != null && (info.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                        val label = ri.loadLabel(pm)?.toString().orEmpty().ifBlank { pkg }
+                        AppEntry(pkg, label, isSys)
+                    }
+                    .distinctBy { it.packageName }
+                    .sortedBy { it.label.lowercase() }
+            }
+            _installedApps.value = list
+        }
+    }
+
+    private fun parseUriNative(uri: String): JSONObject? =
+        runCatching { JSONObject(ReiDnsNative.nativeParseUriJson(uri)) }.getOrNull()
+
+    private fun parseUriFallback(uri: String): JSONObject? {
+        if (!uri.startsWith("reidns://") || !uri.contains("@")) return null
+        val noScheme = uri.removePrefix("reidns://")
+        val auth = noScheme.substringBefore("?")
+        val pk = auth.substringBefore("@")
+        val doms = auth.substringAfter("@").split(",").filter { it.isNotBlank() }
+        if (pk.isBlank() || doms.isEmpty()) return null
+        return JSONObject().apply {
+            put("valid", true)
+            put("pubkey_b64", pk)
+            put("fingerprint", pk.take(8).lowercase())
+            put("domains", JSONArray(doms))
+            put("carrier", "auto")
+            put("encoding", "base36")
+            put("mode", "speed")
+        }
+    }
+
+    private fun parseTelemetry(raw: String): Telemetry = runCatching {
+        val o = JSONObject(raw)
+        Telemetry(
+            state = o.optString("state", "idle"),
+            connectedSinceMs = o.optLong("connected_since_ms", 0L),
+            activeResolver = o.optString("active_resolver", ""),
+            activeCarrier = o.optString("active_carrier", ""),
+            activeDomain = o.optString("active_domain", ""),
+            healthyResolvers = o.optInt("healthy_resolvers", 0),
+            totalResolvers = o.optInt("total_resolvers", 0),
+            txBytes = o.optLong("tx_bytes", 0L),
+            rxBytes = o.optLong("rx_bytes", 0L),
+            txBps = o.optLong("tx_bps", 0L),
+            rxBps = o.optLong("rx_bps", 0L),
+            rttMs = o.optInt("rtt_ms", 0),
+            rtoMs = o.optInt("rto_ms", 0),
+            lossPct = o.optDouble("loss_pct", 0.0),
+            queriesSent = o.optLong("queries_sent", 0L),
+            responsesOk = o.optLong("responses_ok", 0L),
+            retransmits = o.optLong("retransmits", 0L),
+            fecRecovered = o.optLong("fec_recovered", 0L),
+            activeStreams = o.optLong("active_streams", 0L),
+            totalStreams = o.optLong("total_streams", 0L),
+            reconnects = o.optLong("reconnects", 0L),
+            lastError = o.optString("last_error", "")
+        )
+    }.getOrDefault(Telemetry())
+
+    private fun parseLogs(raw: String): List<LogItem> = runCatching {
+        val arr = JSONArray(raw)
+        buildList {
+            for (i in 0 until arr.length()) {
+                val o = arr.getJSONObject(i)
+                add(
+                    LogItem(
+                        id = o.optLong("id", 0L),
+                        tsMs = o.optLong("ts_ms", 0L),
+                        level = o.optString("level", "INFO"),
+                        tag = o.optString("tag", ""),
+                        msg = o.optString("msg", "")
+                    )
+                )
+            }
+        }
+    }.getOrDefault(emptyList())
+
+    private fun parseProbeResults(raw: String): Pair<List<ProbeResult>, String?> {
+        val t = raw.trim()
+        if (t.startsWith("{")) {
+            val err = runCatching { JSONObject(t).optString("error", "Probe error") }.getOrDefault("Probe error")
+            return emptyList<ProbeResult>() to err
+        }
+        return runCatching {
+            val arr = JSONArray(t)
+            val list = buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val wcArr = o.optJSONArray("working_carriers") ?: JSONArray()
+                    val wc = List(wcArr.length()) { wcArr.optString(it) }
+                    val dArr = o.optJSONArray("details") ?: JSONArray()
+                    val details = List(dArr.length()) { idx ->
+                        val d = dArr.getJSONObject(idx)
+                        CarrierProbe(
+                            carrier = d.optString("carrier", ""),
+                            ok = d.optBoolean("ok", false),
+                            rttMs = d.optInt("rtt_ms", 0),
+                            maxUdpPayload = d.optInt("max_udp_payload", 0),
+                            serverTagOk = d.optBoolean("server_tag_ok", false)
+                        )
+                    }
+                    add(
+                        ProbeResult(
+                            resolver = o.optString("resolver", ""),
+                            reachable = o.optBoolean("reachable", false),
+                            serverTagOk = o.optBoolean("server_tag_ok", false),
+                            bestCarrier = o.optString("best_carrier").takeIf { it.isNotBlank() && it != "null" },
+                            bestRttMs = o.optInt("best_rtt_ms", 0),
+                            maxUdpPayload = o.optInt("max_udp_payload", 0),
+                            supportsCompress = o.optBoolean("supports_compress", false),
+                            supportsFec = o.optBoolean("supports_fec", false),
+                            workingCarriers = wc,
+                            details = details,
+                            error = o.optString("error").takeIf { it.isNotBlank() && it != "null" }
+                        )
+                    )
+                }
+            }
+            list to null
+        }.getOrElse { emptyList<ProbeResult>() to (it.message ?: "Failed to parse probe results") }
+    }
+}

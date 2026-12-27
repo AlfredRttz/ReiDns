@@ -1,0 +1,31 @@
+[package]
+name = "reidns-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "reidns"
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "reidns-client"
+path = "src/main.rs"
+
+[features]
+default = []
+android = ["dep:jni"]
+
+[dependencies]
+reidns-proto = { path = "../reidns-proto" }
+base64 = "0.22"
+blake3 = "1"
+jni = { version = "0.21", optional = true }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+smoltcp = { version = "0.11", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "proto-ipv6", "socket-tcp"] }

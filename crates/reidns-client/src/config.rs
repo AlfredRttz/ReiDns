@@ -1,0 +1,305 @@
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use reidns_proto::codec::LabelEncoding;
+use reidns_proto::config::ClientUri;
+use reidns_proto::wire::Carrier;
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, SocketAddr};
+
+/// Curated global public anycast DNS resolvers for quick setup and scanning.
+pub const DEFAULT_RESOLVERS: &[&str] = &[
+    "1.1.1.1",
+    "1.0.0.1",
+    "8.8.8.8",
+    "8.8.4.4",
+    "9.9.9.9",
+    "149.112.112.112",
+    "208.67.222.222",
+    "208.67.220.220",
+    "94.140.14.14",
+    "94.140.15.15",
+    "76.76.2.0",
+    "185.228.168.9",
+    "45.90.28.0",
+    "194.242.2.2",
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientConfig {
+    /// Full `reidns://<pubkey>@<domain1,domain2>?...` URI.
+    pub uri: String,
+    /// Recursive resolver(s) or direct server address(es), e.g. `["1.1.1.1", "8.8.8.8:53"]`.
+    pub resolvers: Vec<String>,
+    /// Carrier override (`"auto"` or `"txt"|"null"|"svcb"|"https"|"cname"|"aaaa"|"a"`).
+    /// When empty, uses the URI's carrier (or `"auto"`).
+    pub carrier: String,
+    /// Label encoding override (`""` uses URI encoding, or `"base36"` / `"base32"`).
+    pub encoding: String,
+    /// Tunnel shaping mode (`""` uses URI mode, or `"speed"` / `"stealth"`).
+    pub mode: String,
+    /// Concurrent pipelined DNS queries kept in flight while traffic is active.
+    pub pipeline: usize,
+    /// Idle poll interval in milliseconds when no tunnel streams are active.
+    pub idle_poll_ms: u64,
+    /// Enable adaptive GF(2^8) Cauchy Reed-Solomon FEC.
+    pub enable_fec: bool,
+    /// Enable LZ4 payload compression.
+    pub enable_compression: bool,
+    /// Use RFC 1035 TCP/53 framing instead of UDP/53 (when resolvers/server permit).
+    pub tcp_dns: bool,
+    /// Advertised EDNS0 UDP payload size (512..=4096).
+    pub edns_udp_size: u16,
+    /// Automatic reconnect on dropped sessions or persistent timeouts.
+    pub auto_reconnect: bool,
+    /// Local SOCKS5 bind address (e.g. `"127.0.0.1:10808"`; empty disables).
+    pub socks_bind: String,
+    /// Local HTTP CONNECT / HTTP proxy bind address (e.g. `"127.0.0.1:10809"`; empty disables).
+    pub http_bind: String,
+    /// Remote DNS server reached over the encrypted tunnel (TCP/53) when handling VPN DNS queries.
+    pub remote_dns: String,
+    /// TUN interface MTU for VPN mode.
+    pub tun_mtu: usize,
+    /// Immediately reply ICMP Port Unreachable to UDP/443 (QUIC) for instant HTTPS TCP fallback.
+    pub block_quic: bool,
+    /// Optional local IPv4 address assigned to the Android TUN interface.
+    pub tun_ipv4: String,
+    /// Optional local IPv6 address assigned to the Android TUN interface (empty disables IPv6).
+    pub tun_ipv6: String,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            uri: String::new(),
+            resolvers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
+            carrier: String::new(),
+            encoding: String::new(),
+            mode: String::new(),
+            pipeline: 8,
+            idle_poll_ms: 600,
+            enable_fec: true,
+            enable_compression: true,
+            tcp_dns: false,
+            edns_udp_size: 1232,
+            auto_reconnect: true,
+            socks_bind: "127.0.0.1:10808".into(),
+            http_bind: "127.0.0.1:10809".into(),
+            remote_dns: "1.1.1.1:53".into(),
+            tun_mtu: 1400,
+            block_quic: true,
+            tun_ipv4: "10.77.0.2".into(),
+            tun_ipv6: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedProfile {
+    pub uri: ClientUri,
+    pub pubkey_tag: [u8; 4],
+    pub resolvers: Vec<SocketAddr>,
+    pub carrier: Option<Carrier>,
+    pub encoding: LabelEncoding,
+    pub stealth: bool,
+    pub pipeline: usize,
+    pub idle_poll_ms: u64,
+    pub enable_fec: bool,
+    pub enable_compression: bool,
+    pub tcp_dns: bool,
+    pub edns_udp_size: u16,
+    pub auto_reconnect: bool,
+    pub remote_dns: SocketAddr,
+}
+
+impl ClientConfig {
+    pub fn resolve(&self) -> Result<ResolvedProfile, String> {
+        let uri = ClientUri::parse(&self.uri).map_err(|e| format!("invalid URI: {e}"))?;
+        let mut resolvers = Vec::new();
+        for raw in &self.resolvers {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            resolvers.push(parse_resolver_addr(trimmed)?);
+        }
+        if resolvers.is_empty() {
+            return Err("at least one resolver is required".into());
+        }
+
+        let carrier_raw = self.carrier.trim().to_ascii_lowercase();
+        let carrier = if carrier_raw.is_empty() {
+            uri.carrier
+        } else if carrier_raw == "auto" {
+            None
+        } else {
+            Some(
+                Carrier::parse(&carrier_raw)
+                    .ok_or_else(|| format!("unknown carrier '{carrier_raw}'"))?,
+            )
+        };
+
+        let enc_raw = self.encoding.trim().to_ascii_lowercase();
+        let encoding = if enc_raw.is_empty() {
+            uri.encoding
+        } else {
+            LabelEncoding::parse(&enc_raw)
+                .ok_or_else(|| format!("unknown encoding '{enc_raw}'"))?
+        };
+
+        let mode_raw = if self.mode.trim().is_empty() {
+            uri.mode.to_ascii_lowercase()
+        } else {
+            self.mode.trim().to_ascii_lowercase()
+        };
+        let stealth = mode_raw == "stealth";
+
+        let tag_full = blake3::hash(&uri.pubkey);
+        let mut pubkey_tag = [0u8; 4];
+        pubkey_tag.copy_from_slice(&tag_full.as_bytes()[..4]);
+
+        let remote_dns = parse_resolver_addr(if self.remote_dns.trim().is_empty() {
+            "1.1.1.1:53"
+        } else {
+            self.remote_dns.trim()
+        })?;
+
+        Ok(ResolvedProfile {
+            uri,
+            pubkey_tag,
+            resolvers,
+            carrier,
+            encoding,
+            stealth,
+            pipeline: self.pipeline.clamp(1, 32),
+            idle_poll_ms: self.idle_poll_ms.clamp(100, 5000),
+            enable_fec: self.enable_fec,
+            enable_compression: self.enable_compression,
+            tcp_dns: self.tcp_dns,
+            edns_udp_size: self.edns_udp_size.clamp(512, 4096),
+            auto_reconnect: self.auto_reconnect,
+            remote_dns,
+        })
+    }
+}
+
+pub fn parse_resolver_addr(raw: &str) -> Result<SocketAddr, String> {
+    let s = raw.trim();
+    if let Ok(sa) = s.parse::<SocketAddr>() {
+        return Ok(sa);
+    }
+    if let Ok(ip) = s.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, 53));
+    }
+    Err(format!("invalid resolver address: '{s}'"))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UriSummary {
+    pub valid: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub pubkey_b64: String,
+    pub fingerprint: String,
+    pub domains: Vec<String>,
+    pub carrier: String,
+    pub encoding: String,
+    pub mode: String,
+}
+
+pub fn parse_uri_summary(raw: &str) -> UriSummary {
+    match ClientUri::parse(raw) {
+        Ok(u) => {
+            let pk_b64 = URL_SAFE_NO_PAD.encode(u.pubkey);
+            let fp_hash = blake3::hash(&u.pubkey);
+            let fp_hex = fp_hash
+                .as_bytes()
+                .iter()
+                .take(4)
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>();
+            UriSummary {
+                valid: true,
+                error: None,
+                pubkey_b64: pk_b64,
+                fingerprint: fp_hex,
+                domains: u.domains,
+                carrier: u.carrier.map(Carrier::as_str).unwrap_or("auto").into(),
+                encoding: u.encoding.as_str().into(),
+                mode: u.mode,
+            }
+        }
+        Err(e) => UriSummary {
+            valid: false,
+            error: Some(e.to_string()),
+            pubkey_b64: String::new(),
+            fingerprint: String::new(),
+            domains: Vec::new(),
+            carrier: "auto".into(),
+            encoding: "base36".into(),
+            mode: "speed".into(),
+        },
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BuildUriInput {
+    pub pubkey_b64: String,
+    pub domains: Vec<String>,
+    #[serde(default = "default_auto")]
+    pub carrier: String,
+    #[serde(default = "default_b36")]
+    pub encoding: String,
+    #[serde(default = "default_speed")]
+    pub mode: String,
+}
+
+fn default_auto() -> String {
+    "auto".into()
+}
+fn default_b36() -> String {
+    "base36".into()
+}
+fn default_speed() -> String {
+    "speed".into()
+}
+
+pub fn build_uri_from_input(inp: &BuildUriInput) -> Result<String, String> {
+    let pk_vec = URL_SAFE_NO_PAD
+        .decode(inp.pubkey_b64.trim())
+        .map_err(|_| "invalid base64url pubkey".to_string())?;
+    let pubkey: [u8; 32] = pk_vec
+        .try_into()
+        .map_err(|_| "pubkey must decode to 32 bytes".to_string())?;
+    let domains: Vec<String> = inp
+        .domains
+        .iter()
+        .map(|d| d.trim().trim_matches('.').to_ascii_lowercase())
+        .filter(|d| !d.is_empty())
+        .collect();
+    if domains.is_empty() {
+        return Err("at least one domain is required".into());
+    }
+    let carrier = if inp.carrier.trim().is_empty() || inp.carrier.eq_ignore_ascii_case("auto") {
+        None
+    } else {
+        Some(
+            Carrier::parse(inp.carrier.trim())
+                .ok_or_else(|| format!("unknown carrier '{}'", inp.carrier))?,
+        )
+    };
+    let encoding = LabelEncoding::parse(inp.encoding.trim())
+        .ok_or_else(|| format!("unknown encoding '{}'", inp.encoding))?;
+    let mode = if inp.mode.eq_ignore_ascii_case("stealth") {
+        "stealth".to_string()
+    } else {
+        "speed".to_string()
+    };
+    Ok(ClientUri {
+        pubkey,
+        domains,
+        carrier,
+        encoding,
+        mode,
+    }
+    .to_uri())
+}
