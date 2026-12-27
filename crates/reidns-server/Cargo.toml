@@ -1,0 +1,16 @@
+[package]
+name = "reidns-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reidns-proto = { path = "../reidns-proto" }
+base64 = "0.22"
+blake3 = "1"
+ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "rand_core", "std", "zeroize"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+serde = { version = "1", features = ["derive"] }
+socket2 = { version = "0.5", features = ["all"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync", "signal"] }
+toml = "0.8"

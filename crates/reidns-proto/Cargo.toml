@@ -1,0 +1,15 @@
+[package]
+name = "reidns-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+blake3 = "1"
+chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc"] }
+ed25519-dalek = { version = "2", default-features = false, features = ["alloc", "rand_core", "std", "zeroize"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-encode", "safe-decode", "std"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets", "alloc", "zeroize"] }
+zeroize = { version = "1", features = ["derive"] }

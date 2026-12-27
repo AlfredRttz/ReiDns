@@ -1,0 +1,5 @@
+target/
+dist/
+*.key
+server.toml
+.DS_Store

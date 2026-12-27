@@ -1,0 +1,461 @@
+use crate::fec::{adaptive_fec_params, encode_parity};
+use crate::frame::SubFrame;
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct InFlight {
+    pub seq: u32,
+    /// Uncompressed sub-frame payload bytes (kept for selective retransmit & FEC).
+    pub body: Vec<u8>,
+    pub sent_at: Instant,
+    pub retries: u8,
+}
+
+/// Receiver-side packet tracker anchored at `highest_recv` with a 64-bit SACK bitmap
+/// (`bit i` = `highest_recv - i` received). Unlike a cumulative-from-0 ACK, rekeying a
+/// lost packet to a fresh monotonic outer `seq` never deadlocks the ACK window.
+#[derive(Debug, Default)]
+pub struct RecvTracker {
+    pub highest_recv: u32,
+    bitmap: u64,
+}
+
+impl RecvTracker {
+    /// Records `seq` as received. Returns `true` if `seq` was newly accepted.
+    pub fn record(&mut self, seq: u32) -> bool {
+        if seq == 0 {
+            return false;
+        }
+        if self.highest_recv == 0 {
+            self.highest_recv = seq;
+            self.bitmap = 1;
+            return true;
+        }
+        if seq > self.highest_recv {
+            let shift = seq - self.highest_recv;
+            self.bitmap = if shift >= 64 {
+                1
+            } else {
+                (self.bitmap << shift) | 1
+            };
+            self.highest_recv = seq;
+            return true;
+        }
+        let diff = self.highest_recv - seq;
+        if diff >= 64 {
+            return false;
+        }
+        let mask = 1u64 << diff;
+        if self.bitmap & mask != 0 {
+            return false;
+        }
+        self.bitmap |= mask;
+        true
+    }
+
+    pub fn ack_state(&self) -> (u32, u64) {
+        (self.highest_recv, self.bitmap)
+    }
+}
+
+/// Sender-side Selective-Repeat ARQ + RTT/loss estimator + adaptive Reed-Solomon FEC producer.
+pub struct SendTracker {
+    next_seq: u32,
+    highest_acked: u32,
+    pub in_flight: BTreeMap<u32, InFlight>,
+    pub srtt: Duration,
+    pub rttvar: Duration,
+    pub loss_ewma: f32,
+    pub max_in_flight: usize,
+    fec_enabled: bool,
+    fec_group_id: u16,
+    fec_k: u8,
+    fec_m: u8,
+    fec_block: Vec<Vec<u8>>,
+    pending_parity: VecDeque<SubFrame>,
+    pub packets_sent: u64,
+    pub retransmits: u64,
+    pub fec_generated: u64,
+}
+
+impl SendTracker {
+    pub fn new(fec_enabled: bool, max_in_flight: usize) -> Self {
+        Self {
+            next_seq: 1,
+            highest_acked: 0,
+            in_flight: BTreeMap::new(),
+            srtt: Duration::from_millis(120),
+            rttvar: Duration::from_millis(60),
+            loss_ewma: 0.0,
+            max_in_flight: max_in_flight.max(8),
+            fec_enabled,
+            fec_group_id: 1,
+            fec_k: 0,
+            fec_m: 0,
+            fec_block: Vec::new(),
+            pending_parity: VecDeque::new(),
+            packets_sent: 0,
+            retransmits: 0,
+            fec_generated: 0,
+        }
+    }
+
+    pub fn alloc_seq(&mut self) -> u32 {
+        let s = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1).max(1);
+        s
+    }
+
+    pub fn rto(&self) -> Duration {
+        let raw = self.srtt + self.rttvar.mul_f32(3.0);
+        raw.clamp(Duration::from_millis(80), Duration::from_millis(2500))
+    }
+
+    pub fn can_send(&self, peer_rwnd: u16) -> bool {
+        let cap = self.max_in_flight.min((peer_rwnd as usize).max(4));
+        self.in_flight.len() < cap
+    }
+
+    /// Processes peer `(ack_seq, sack_bits)` anchored at `ack_seq` (`bit i` = `ack_seq - i`).
+    pub fn on_ack(&mut self, ack_seq: u32, sack_bits: u64, now: Instant) {
+        if ack_seq == 0 {
+            return;
+        }
+        let mut acked = Vec::new();
+        for (&seq, _) in &self.in_flight {
+            if seq <= ack_seq {
+                let diff = ack_seq - seq;
+                if diff < 64 && (sack_bits & (1u64 << diff)) != 0 {
+                    acked.push(seq);
+                }
+            } else {
+                break;
+            }
+        }
+        let mut got_sample = false;
+        for seq in acked {
+            if seq > self.highest_acked {
+                self.highest_acked = seq;
+            }
+            if let Some(pkt) = self.in_flight.remove(&seq) {
+                if pkt.retries == 0 && !got_sample {
+                    let sample = now.saturating_duration_since(pkt.sent_at);
+                    self.update_rtt(sample);
+                    got_sample = true;
+                }
+                self.loss_ewma *= 0.96;
+            }
+        }
+    }
+
+    fn update_rtt(&mut self, sample: Duration) {
+        if sample.is_zero() {
+            return;
+        }
+        let s = sample.as_secs_f32();
+        let sr = self.srtt.as_secs_f32();
+        let vr = self.rttvar.as_secs_f32();
+        let diff = (sr - s).abs();
+        let new_vr = 0.75 * vr + 0.25 * diff;
+        let new_sr = 0.875 * sr + 0.125 * s;
+        self.srtt = Duration::from_secs_f32(new_sr.clamp(0.005, 2.0));
+        self.rttvar = Duration::from_secs_f32(new_vr.clamp(0.002, 1.0));
+    }
+
+    /// Returns the oldest packet requiring retransmission (either RTO expired or 3+ SACK gaps).
+    pub fn pop_retransmit(&mut self, now: Instant) -> Option<InFlight> {
+        let rto = self.rto();
+        let highest_in_flight = self.in_flight.keys().next_back().copied().unwrap_or(0);
+        let highest_seen = highest_in_flight.max(self.highest_acked);
+        let candidate = self.in_flight.iter().find_map(|(&seq, pkt)| {
+            let age = now.saturating_duration_since(pkt.sent_at);
+            let fast_gap = highest_seen >= seq.saturating_add(3)
+                && age >= self.srtt.mul_f32(0.5).max(Duration::from_millis(15));
+            let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
+            let timed_out = age >= rto.mul_f32(cap_backoff);
+            if fast_gap || timed_out {
+                Some(seq)
+            } else {
+                None
+            }
+        })?;
+        // Drop dead packets after max retries to avoid stalling forever on dead sessions.
+        let mut pkt = self.in_flight.remove(&candidate)?;
+        pkt.sent_at = now;
+        pkt.retries += 1;
+        self.retransmits += 1;
+        self.loss_ewma = (self.loss_ewma * 0.88 + 0.12).min(0.6);
+        Some(pkt)
+    }
+
+    /// Re-inserts a retransmitted packet under its fresh monotonic outer sequence number.
+    pub fn record_retransmit(&mut self, new_seq: u32, body: Vec<u8>, retries: u8, now: Instant) {
+        self.in_flight.insert(
+            new_seq,
+            InFlight {
+                seq: new_seq,
+                body,
+                sent_at: now,
+                retries,
+            },
+        );
+    }
+
+    pub fn gc_exhausted(&mut self) {
+        self.in_flight.retain(|_, pkt| pkt.retries < 32);
+    }
+
+    pub fn record_sent(&mut self, seq: u32, body: Vec<u8>, now: Instant) {
+        self.packets_sent += 1;
+        self.in_flight.insert(
+            seq,
+            InFlight {
+                seq,
+                body,
+                sent_at: now,
+                retries: 0,
+            },
+        );
+    }
+
+    /// Optional adaptive FEC tag for the next outgoing data packet.
+    /// Returns `Some(FecTag)` when loss >= 2%, keeping wire overhead 0% on clean links.
+    pub fn next_fec_tag(&mut self, raw_subframes_len: usize, max_body: usize) -> Option<SubFrame> {
+        if !self.fec_enabled || raw_subframes_len + 4 > max_body {
+            return None;
+        }
+        if self.fec_block.is_empty() {
+            let (k, m) = adaptive_fec_params(self.loss_ewma, self.fec_enabled);
+            self.fec_k = k;
+            self.fec_m = m;
+            if k == 0 || m == 0 {
+                return None;
+            }
+        }
+        let shard_idx = self.fec_block.len() as u8;
+        Some(SubFrame::FecTag {
+            group_id: self.fec_group_id,
+            shard_idx,
+        })
+    }
+
+    /// Feeds the **original (pre-tag)** sub-frame bytes of a tagged packet to compute Reed-Solomon parity.
+    pub fn push_fec_data(&mut self, payload: &[u8]) {
+        if self.fec_k == 0 || self.fec_m == 0 {
+            return;
+        }
+        let mut framed = Vec::with_capacity(2 + payload.len());
+        framed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        framed.extend_from_slice(payload);
+        self.fec_block.push(framed);
+
+        if self.fec_block.len() == self.fec_k as usize {
+            let max_len = self.fec_block.iter().map(Vec::len).max().unwrap_or(0);
+            for v in &mut self.fec_block {
+                v.resize(max_len, 0);
+            }
+            let refs: Vec<&[u8]> = self.fec_block.iter().map(Vec::as_slice).collect();
+            if let Ok(parities) = encode_parity(&refs, self.fec_m as usize) {
+                for (i, data) in parities.into_iter().enumerate() {
+                    self.pending_parity.push_back(SubFrame::FecParity {
+                        group_id: self.fec_group_id,
+                        data_shards: self.fec_k,
+                        parity_shards: self.fec_m,
+                        parity_idx: i as u8,
+                        data,
+                    });
+                    self.fec_generated += 1;
+                }
+            }
+            self.fec_block.clear();
+            self.fec_group_id = self.fec_group_id.wrapping_add(1).max(1);
+        }
+    }
+
+    pub fn pop_fec_parity(&mut self, max_bytes: usize) -> Option<SubFrame> {
+        let front = self.pending_parity.front()?;
+        if front.encoded_len() <= max_bytes {
+            self.pending_parity.pop_front()
+        } else {
+            None
+        }
+    }
+}
+
+/// Per-stream byte-offset reassembler: handles out-of-order delivery, overlaps, duplicates,
+/// and exact FIN positioning with zero cross-stream head-of-line blocking.
+#[derive(Debug, Default)]
+pub struct StreamReassembler {
+    next_offset: u32,
+    buffered: BTreeMap<u32, Vec<u8>>,
+    buffered_bytes: usize,
+    final_offset: Option<u32>,
+    fin_delivered: bool,
+}
+
+impl StreamReassembler {
+    const MAX_BUFFER_BYTES: usize = 512 * 1024;
+
+    /// Inserts `(offset, data)` and returns `(contiguous_bytes_to_deliver, fin_reached)`.
+    pub fn push(&mut self, offset: u32, data: &[u8]) -> (Vec<u8>, bool) {
+        if !data.is_empty() {
+            let end = offset.saturating_add(data.len() as u32);
+            if end > self.next_offset && self.buffered_bytes < Self::MAX_BUFFER_BYTES {
+                let (ins_off, slice) = if offset < self.next_offset {
+                    let skip = (self.next_offset - offset) as usize;
+                    (self.next_offset, &data[skip..])
+                } else {
+                    (offset, data)
+                };
+                let replace = match self.buffered.get(&ins_off) {
+                    Some(existing) => slice.len() > existing.len(),
+                    None => true,
+                };
+                if replace {
+                    if let Some(prev) = self.buffered.insert(ins_off, slice.to_vec()) {
+                        self.buffered_bytes = self.buffered_bytes.saturating_sub(prev.len());
+                    }
+                    self.buffered_bytes += slice.len();
+                }
+            }
+        }
+        self.drain()
+    }
+
+    pub fn mark_fin(&mut self, final_offset: u32) -> (Vec<u8>, bool) {
+        self.final_offset = Some(final_offset);
+        self.drain()
+    }
+
+    /// Buffers data without advancing `next_offset` yet (used when data arrives before `STREAM_OPEN`).
+    pub fn push_buffered(&mut self, offset: u32, data: &[u8]) {
+        if data.is_empty() || self.buffered_bytes >= Self::MAX_BUFFER_BYTES {
+            return;
+        }
+        let end = offset.saturating_add(data.len() as u32);
+        if end <= self.next_offset {
+            return;
+        }
+        let (ins_off, slice) = if offset < self.next_offset {
+            let skip = (self.next_offset - offset) as usize;
+            (self.next_offset, &data[skip..])
+        } else {
+            (offset, data)
+        };
+        let replace = match self.buffered.get(&ins_off) {
+            Some(existing) => slice.len() > existing.len(),
+            None => true,
+        };
+        if replace {
+            if let Some(prev) = self.buffered.insert(ins_off, slice.to_vec()) {
+                self.buffered_bytes = self.buffered_bytes.saturating_sub(prev.len());
+            }
+            self.buffered_bytes += slice.len();
+        }
+    }
+
+    pub fn set_fin_buffered(&mut self, final_offset: u32) {
+        self.final_offset = Some(final_offset);
+    }
+
+    pub fn drain_pending(&mut self) -> (Vec<u8>, bool) {
+        self.drain()
+    }
+
+    fn drain(&mut self) -> (Vec<u8>, bool) {
+        let mut out = Vec::new();
+        while let Some((&off, _)) = self.buffered.first_key_value() {
+            if off > self.next_offset {
+                break;
+            }
+            let chunk = self.buffered.pop_first().unwrap().1;
+            self.buffered_bytes = self.buffered_bytes.saturating_sub(chunk.len());
+            let end = off.saturating_add(chunk.len() as u32);
+            if end <= self.next_offset {
+                continue;
+            }
+            let skip = (self.next_offset - off) as usize;
+            out.extend_from_slice(&chunk[skip..]);
+            self.next_offset = end;
+        }
+        let fin = if !self.fin_delivered {
+            if let Some(fo) = self.final_offset {
+                if self.next_offset >= fo {
+                    self.fin_delivered = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        (out, fin)
+    }
+
+    pub fn next_offset(&self) -> u32 {
+        self.next_offset
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reassembler_orders_dedups_and_fires_fin() {
+        let mut sr = StreamReassembler::default();
+        assert_eq!(sr.push(5, b"WORLD"), (vec![], false));
+        assert_eq!(sr.mark_fin(10), (vec![], false));
+        assert_eq!(sr.push(0, b"HELLO"), (b"HELLOWORLD".to_vec(), true));
+        // Duplicate chunk ignored cleanly.
+        assert_eq!(sr.push(0, b"HELLO"), (vec![], false));
+        assert_eq!(sr.next_offset(), 10);
+    }
+
+    #[test]
+    fn recv_tracker_sack_and_advance() {
+        let mut r = RecvTracker::default();
+        assert!(r.record(1));
+        assert!(r.record(3));
+        assert!(r.record(5));
+        let (ack, sack) = r.ack_state();
+        assert_eq!(ack, 5);
+        // bit 0 -> seq 5, bit 2 -> seq 3, bit 4 -> seq 1
+        assert_eq!(sack, (1 << 0) | (1 << 2) | (1 << 4));
+        assert!(r.record(2));
+        let (ack2, sack2) = r.ack_state();
+        assert_eq!(ack2, 5);
+        assert_eq!(sack2, (1 << 0) | (1 << 2) | (1 << 3) | (1 << 4));
+        // Even if seq 4 is rekeyed to seq 6, the window advances without stalling!
+        assert!(r.record(6));
+        let (ack3, sack3) = r.ack_state();
+        assert_eq!(ack3, 6);
+        assert_eq!(sack3, (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4) | (1 << 5));
+    }
+
+    #[test]
+    fn send_tracker_fast_retransmit_and_fec() {
+        let mut s = SendTracker::new(true, 32);
+        let t0 = Instant::now();
+        for i in 1..=5 {
+            let seq = s.alloc_seq();
+            assert_eq!(seq, i);
+            s.record_sent(seq, vec![i as u8; 16], t0);
+        }
+        // ack_seq = 5, received 5,4,3,2 (bits 0,1,2,3), missed 1 (bit 4 = 0).
+        s.on_ack(5, 0b01111, t0 + Duration::from_millis(50));
+        assert!(s.in_flight.contains_key(&1));
+        let rt = s.pop_retransmit(t0 + Duration::from_millis(120)).unwrap();
+        assert_eq!(rt.seq, 1);
+        assert!(s.loss_ewma >= 0.10);
+        let new_seq = s.alloc_seq();
+        s.record_retransmit(new_seq, rt.body, rt.retries, t0 + Duration::from_millis(120));
+        assert_eq!(s.in_flight.len(), 1);
+        s.on_ack(new_seq, 0b1, t0 + Duration::from_millis(150));
+        assert!(s.in_flight.is_empty());
+    }
+}

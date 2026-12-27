@@ -1,0 +1,30 @@
+# ReiDns Server configuration
+listen = ["0.0.0.0:53"]
+enable_tcp = true
+# 0 = auto (one SO_REUSEPORT UDP worker per CPU core)
+workers = 0
+
+# Add multiple delegated subdomains for client domain rotation
+domains = ["t1.example.com"]
+
+identity_key_file = "/etc/reidns/server.key"
+# Optional public IPs returned for benign apex/ns1 A/AAAA probes
+# public_ipv4 = "203.0.113.10"
+# public_ipv6 = "2001:db8::10"
+
+# Default upstream label encoding: "base36" (denser) or "base32"
+encoding = "base36"
+max_udp_payload = 1232
+
+max_sessions = 2048
+max_streams_per_session = 256
+session_idle_secs = 120
+poll_hold_ms = 25
+connect_timeout_ms = 8000
+
+# SSRF guard: keep false on public VPS so clients cannot reach localhost / metadata / LAN
+allow_private_targets = false
+
+enable_compression = true
+enable_fec = true
+stats_interval_secs = 30

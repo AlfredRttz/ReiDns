@@ -1,0 +1,10 @@
+[package]
+name = "reidns-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+reidns-proto = { path = "../reidns-proto" }
+rand_core = { version = "0.6", features = ["getrandom"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
