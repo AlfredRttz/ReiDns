@@ -18,18 +18,18 @@ use tokio::sync::Semaphore;
 pub type ProbeProtectFn = Arc<dyn Fn(i32) -> bool + Send + Sync>;
 
 /// Preferred order when auto-selecting a carrier from probe results.
-/// Balances raw payload capacity, resolver compatibility, and stealth flexibility.
+/// `NULL` carries zero framing overhead, followed by `TXT`, `SVCB`, and `HTTPS`.
 pub const AUTO_CARRIER_ORDER: &[Carrier] = &[
+    Carrier::Null,
     Carrier::Txt,
     Carrier::Svcb,
-    Carrier::Null,
     Carrier::Https,
     Carrier::Aaaa,
     Carrier::A,
     Carrier::Cname,
 ];
 
-const PRIMARY_CARRIERS: &[Carrier] = &[Carrier::Txt, Carrier::Svcb, Carrier::Null, Carrier::Https];
+const PRIMARY_CARRIERS: &[Carrier] = &[Carrier::Txt, Carrier::Null, Carrier::Svcb, Carrier::Https];
 /// Hard global limit on simultaneous DNS probe packets so mobile NAT/FD limits are never flooded.
 const MAX_GLOBAL_INFLIGHT_PROBES: usize = 24;
 
@@ -535,7 +535,7 @@ pub async fn discover_live_resolvers(
     .await;
     found.extend(res_a);
 
-    // Wave B: try remaining high-capacity carriers (svcb, null, https) only if Wave A found ZERO
+    // Wave B: try remaining high-capacity carriers (null, svcb, https) only if Wave A found ZERO
     // handshake-verified live resolvers — avoids stalling connect for 20s hunting extra backups.
     if found.is_empty() && primary.len() > 1 && !cancel.load(Ordering::Relaxed) {
         let rem: Vec<SocketAddr> = candidates

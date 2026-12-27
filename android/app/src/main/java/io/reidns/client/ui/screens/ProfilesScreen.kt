@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileCopy
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
@@ -53,7 +54,6 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.reidns.client.model.ALL_CARRIERS
 import io.reidns.client.model.ServerProfile
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.components.SignalBadge
@@ -63,8 +63,11 @@ import io.reidns.client.ui.theme.SignalColors
 fun ProfilesScreen(
     profiles: List<ServerProfile>,
     activeProfileId: String?,
+    candidateCount: Int,
+    candidateSourceName: String,
     onSelect: (String) -> Unit,
     onImportUri: (String, String?) -> Result<ServerProfile>,
+    onImportResolversFile: () -> Unit,
     onDuplicate: (String) -> Unit,
     onSaveManual: (String?, String, String, String, String, String, String) -> Result<ServerProfile>,
     onDelete: (String) -> Unit
@@ -132,7 +135,34 @@ fun ProfilesScreen(
             )
         }
 
-        Spacer(Modifier.height(12.dp))
+        Spacer(Modifier.height(10.dp))
+
+        // Direct resolver list file import card attached to the active profile workflow
+        BentoCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onImportResolversFile() },
+            borderColor = SignalColors.Mint.copy(alpha = 0.4f)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Resolver List (.txt)", color = SignalColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                    Text(
+                        "$candidateSourceName · $candidateCount IPs (auto-scanned on Connect)",
+                        color = SignalColors.TextSecondary,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                Icon(Icons.Rounded.FolderOpen, contentDescription = "Import .txt", tint = SignalColors.Mint, modifier = Modifier.size(20.dp))
+            }
+        }
+
+        Spacer(Modifier.height(10.dp))
 
         if (profiles.isEmpty()) {
             BentoCard(modifier = Modifier.fillMaxWidth()) {
@@ -329,17 +359,7 @@ fun ProfilesScreen(
                     if (errText != null) {
                         Text(errText!!, color = SignalColors.Coral, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     }
-                    Text("Carrier", fontSize = 11.sp, color = SignalColors.TextSecondary)
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        (listOf("auto") + ALL_CARRIERS.take(3)).forEach { c ->
-                            FilterChip(selected = carrier == c, onClick = { carrier = c }, label = { Text(c.uppercase(), fontSize = 10.sp) })
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        ALL_CARRIERS.drop(3).forEach { c ->
-                            FilterChip(selected = carrier == c, onClick = { carrier = c }, label = { Text(c.uppercase(), fontSize = 10.sp) })
-                        }
-                    }
+                    Text("Carrier is negotiated automatically per resolver (AUTO).", fontSize = 11.sp, color = SignalColors.TextMuted)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("base36", "base32").forEach { e ->
                             FilterChip(selected = encoding == e, onClick = { encoding = e }, label = { Text(e.uppercase(), fontSize = 10.sp) })

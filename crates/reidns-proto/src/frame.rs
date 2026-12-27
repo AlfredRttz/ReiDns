@@ -450,6 +450,11 @@ pub fn decode_subframes(mut b: &[u8]) -> Result<Vec<SubFrame>> {
     Ok(out)
 }
 
+/// Returns the wire length of `input` when compressed with `lz4_flex::compress_prepend_size`.
+pub fn lz4_compressed_len(input: &[u8]) -> usize {
+    lz4_flex::compress_prepend_size(input).len()
+}
+
 #[derive(Debug, Clone)]
 pub struct DataPlaintext {
     /// Highest packet sequence number actually received from the peer.

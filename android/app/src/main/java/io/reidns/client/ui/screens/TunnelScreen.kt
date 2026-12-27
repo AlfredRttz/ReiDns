@@ -33,6 +33,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Radar
@@ -102,6 +103,7 @@ fun TunnelScreen(
     onOpenSettings: () -> Unit,
     onOpenProfiles: () -> Unit,
     onOpenResolvers: () -> Unit,
+    onImportResolversFile: () -> Unit,
     onOpenLogs: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -226,7 +228,7 @@ fun TunnelScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         SignalBadge(text = activePreset.uppercase(), accent = SignalColors.Mint)
                         SignalBadge(
-                            text = (settings.carrierOverride.ifBlank { profile.carrier }).uppercase(),
+                            text = if (settings.carrierOverride.isBlank() || settings.carrierOverride == "auto") "AUTO" else settings.carrierOverride.uppercase(),
                             accent = SignalColors.Ice
                         )
                     }
@@ -562,14 +564,24 @@ fun TunnelScreen(
         // Quick Actions
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             OutlinedButton(
+                onClick = onImportResolversFile,
+                modifier = Modifier.weight(1f),
+                shape = RoundedCornerShape(12.dp),
+                border = BorderStroke(1.dp, SignalColors.Mint.copy(alpha = 0.55f))
+            ) {
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Mint)
+                Spacer(Modifier.width(5.dp))
+                Text("Import .txt", color = SignalColors.Mint, fontSize = 12.sp)
+            }
+            OutlinedButton(
                 onClick = onOpenResolvers,
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.dp, SignalColors.BorderBright)
             ) {
-                Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Mint)
-                Spacer(Modifier.width(6.dp))
-                Text("Probe Pool", color = SignalColors.TextPrimary, fontSize = 12.sp)
+                Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Ice)
+                Spacer(Modifier.width(5.dp))
+                Text("Pool ($candidateCount)", color = SignalColors.TextPrimary, fontSize = 12.sp)
             }
             OutlinedButton(
                 onClick = {
@@ -577,13 +589,10 @@ fun TunnelScreen(
                     copyText(ctx, "ReiDns URI", uri)
                 },
                 enabled = profile != null,
-                modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.dp, SignalColors.BorderBright)
             ) {
                 Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Ice)
-                Spacer(Modifier.width(6.dp))
-                Text("Copy URI", color = SignalColors.TextPrimary, fontSize = 12.sp)
             }
         }
         Spacer(Modifier.height(8.dp))

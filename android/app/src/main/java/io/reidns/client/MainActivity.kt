@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
+import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -128,6 +129,35 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
         }
     }
 
+    // Shared .txt resolver list picker accessible from Tunnel, Profiles, and Resolver Lab.
+    val resolverFilePicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        runCatching {
+            var name = "resolvers.txt"
+            activity.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) {
+                    val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (idx >= 0) name = c.getString(idx) ?: name
+                }
+            }
+            val text = activity.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            name to text
+        }.onSuccess { (name, text) ->
+            vm.importResolversFromFile(text, name, replaceExisting = true, autoScan = true)
+                .onSuccess { cnt ->
+                    Toast.makeText(activity, "Loaded $cnt IPs from $name — auto-scanning live pool", Toast.LENGTH_LONG).show()
+                    tab = Tab.RESOLVERS
+                }
+                .onFailure {
+                    Toast.makeText(activity, it.message ?: "Invalid file", Toast.LENGTH_LONG).show()
+                }
+        }.onFailure {
+            Toast.makeText(activity, "Failed to read file: ${it.message}", Toast.LENGTH_LONG).show()
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             notifLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
@@ -221,13 +251,17 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                         onOpenSettings = { subPage = SubPage.SETTINGS },
                         onOpenProfiles = { tab = Tab.PROFILES },
                         onOpenResolvers = { tab = Tab.RESOLVERS },
+                        onImportResolversFile = { resolverFilePicker.launch(arrayOf("text/*", "*/*")) },
                         onOpenLogs = { tab = Tab.LOGS }
                     )
                     Tab.PROFILES -> ProfilesScreen(
                         profiles = profiles,
                         activeProfileId = activeProfile?.id,
+                        candidateCount = candidateResolvers.size,
+                        candidateSourceName = candidateSourceName,
                         onSelect = vm::selectProfile,
                         onImportUri = vm::importUri,
+                        onImportResolversFile = { resolverFilePicker.launch(arrayOf("text/*", "*/*")) },
                         onDuplicate = vm::duplicateProfile,
                         onSaveManual = vm::saveProfileManual,
                         onDelete = vm::deleteProfile

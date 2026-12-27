@@ -83,13 +83,13 @@ impl Default for ClientConfig {
             resolvers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
             candidate_resolvers: Vec::new(),
             system_dns: Vec::new(),
-            pool_mode: "pinned".into(),
+            pool_mode: "multi".into(),
             auto_discover: true,
             carrier: String::new(),
             encoding: String::new(),
             mode: String::new(),
-            pipeline: 16,
-            idle_poll_ms: 500,
+            pipeline: 24,
+            idle_poll_ms: 400,
             enable_fec: true,
             enable_compression: true,
             tcp_dns: false,
@@ -175,10 +175,10 @@ impl ClientConfig {
                 return Err("at least one resolver is required".into());
             }
         }
-        let pool_mode = if self.pool_mode.trim().eq_ignore_ascii_case("multi") {
-            PoolMode::Multi
-        } else {
+        let pool_mode = if self.pool_mode.trim().eq_ignore_ascii_case("pinned") {
             PoolMode::Pinned
+        } else {
+            PoolMode::Multi
         };
 
         let carrier_raw = self.carrier.trim().to_ascii_lowercase();
@@ -228,7 +228,7 @@ impl ClientConfig {
             carrier,
             encoding,
             stealth,
-            pipeline: self.pipeline.clamp(1, 48),
+            pipeline: self.pipeline.clamp(1, 64),
             idle_poll_ms: self.idle_poll_ms.clamp(100, 5000),
             enable_fec: self.enable_fec,
             enable_compression: self.enable_compression,

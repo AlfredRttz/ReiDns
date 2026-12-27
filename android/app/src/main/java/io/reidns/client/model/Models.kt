@@ -12,8 +12,8 @@ enum class SplitMode(val id: String, val label: String) {
 }
 
 enum class PoolMode(val id: String, val label: String, val desc: String) {
-    PINNED("pinned", "Pinned + Failover", "Stays on fastest verified resolver; auto-switches if it drops"),
-    MULTI("multi", "Multi-Striping", "Splits traffic across fast verified resolvers")
+    MULTI("multi", "Multi-AIMD (Fast)", "Spreads traffic across all live resolvers like Slipstream/Cotten"),
+    PINNED("pinned", "Pinned + Failover", "Stays on single fastest verified resolver; auto-switches if it drops")
 }
 
 enum class SpeedPreset(
@@ -25,10 +25,10 @@ enum class SpeedPreset(
     val enableFec: Boolean,
     val desc: String
 ) {
-    ECO("eco", "Eco", 8, 750, 1232, true, "Low battery & quiet"),
-    BALANCED("balanced", "Balanced", 16, 500, 1232, true, "Best daily mix"),
-    TURBO("turbo", "Turbo", 24, 350, 1232, true, "High throughput"),
-    MAX("max", "Max", 32, 250, 1232, true, "Aggressive speed")
+    ECO("eco", "Eco", 12, 600, 1232, true, "Low battery & quiet"),
+    BALANCED("balanced", "Balanced", 24, 400, 1232, true, "Best daily mix"),
+    TURBO("turbo", "Turbo", 40, 250, 1232, true, "High multi-path speed"),
+    MAX("max", "Max", 64, 150, 1232, true, "Maximum pool throughput")
 }
 
 data class ServerProfile(
@@ -50,14 +50,14 @@ data class AppSettings(
     val carrierOverride: String = "",
     val encodingOverride: String = "",
     val modeOverride: String = "",
-    val pipeline: Int = 16,
-    val idlePollMs: Int = 500,
+    val pipeline: Int = 24,
+    val idlePollMs: Int = 400,
     val enableFec: Boolean = true,
     val enableCompression: Boolean = true,
     val tcpDns: Boolean = false,
     val ednsUdpSize: Int = 1232,
     val autoReconnect: Boolean = true,
-    val poolMode: PoolMode = PoolMode.PINNED,
+    val poolMode: PoolMode = PoolMode.MULTI,
     val autoDiscover: Boolean = true,
     val remoteDns: String = "1.1.1.1:53",
     val tunMtu: Int = 1400,

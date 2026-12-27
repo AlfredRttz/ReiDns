@@ -126,7 +126,7 @@ fun ResolversScreen(
         }.onSuccess { (name, text) ->
             onImportFile(text, name, true)
                 .onSuccess { cnt ->
-                    Toast.makeText(ctx, "Loaded $cnt resolvers from $name", Toast.LENGTH_LONG).show()
+                    Toast.makeText(ctx, "Loaded $cnt IPs from $name — auto-scanning live pool", Toast.LENGTH_LONG).show()
                 }
                 .onFailure {
                     Toast.makeText(ctx, it.message ?: "Invalid file", Toast.LENGTH_LONG).show()
@@ -235,9 +235,9 @@ fun ResolversScreen(
         // Pool Mode & Auto-Discover Card
         BentoCard(modifier = Modifier.fillMaxWidth()) {
             SegmentedModeSwitch(
-                options = listOf(PoolMode.PINNED.id to "PINNED + FAILOVER", PoolMode.MULTI.id to "MULTI-STRIPING"),
+                options = listOf(PoolMode.MULTI.id to "MULTI-AIMD (FAST)", PoolMode.PINNED.id to "PINNED + FAILOVER"),
                 selectedId = settings.poolMode.id,
-                onSelect = { id -> onPoolModeChange(if (id == PoolMode.MULTI.id) PoolMode.MULTI else PoolMode.PINNED) },
+                onSelect = { id -> onPoolModeChange(if (id == PoolMode.PINNED.id) PoolMode.PINNED else PoolMode.MULTI) },
                 modifier = Modifier.fillMaxWidth()
             )
             Spacer(Modifier.height(6.dp))
@@ -247,9 +247,9 @@ fun ResolversScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto-find live on Connect", fontSize = 12.sp, color = SignalColors.TextPrimary)
+                    Text("Auto-use & expand pool on Connect", fontSize = 12.sp, color = SignalColors.TextPrimary)
                     Text(
-                        "Uses this list + phone DNS automatically; verifies real handshake",
+                        "Connects fast on #1 live IP, then hot-adds the rest from your file automatically",
                         fontSize = 10.sp,
                         color = SignalColors.TextMuted
                     )
@@ -265,23 +265,15 @@ fun ResolversScreen(
             }
         }
 
-        Spacer(Modifier.height(8.dp))
+        Spacer(Modifier.height(6.dp))
 
-        // Carrier Selection Chips
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            ALL_CARRIERS.forEach { c ->
-                FilterChip(
-                    selected = c in selectedCarriers,
-                    onClick = { onToggleCarrier(c) },
-                    label = { Text(c.uppercase(), fontSize = 11.sp, fontFamily = FontFamily.Monospace) }
-                )
-            }
-        }
+        // Carriers are now auto-negotiated per resolver by the DNS engine (optional override in Settings).
+        Text(
+            text = "DNS carriers negotiated automatically per resolver (zero manual setup).",
+            color = SignalColors.TextMuted,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace
+        )
 
         if (probing) {
             Spacer(Modifier.height(6.dp))

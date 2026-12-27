@@ -178,11 +178,12 @@ pub fn aead_open(
         .map_err(|_| Error::Crypto("decrypt/auth failed"))
 }
 
-/// 64-packet sliding anti-replay window rejecting duplicate or too-old sequence numbers.
+/// 128-packet sliding anti-replay window rejecting duplicate or too-old sequence numbers.
+/// Wide window prevents spurious drops during multi-resolver striping across heterogeneous RTTs.
 #[derive(Debug, Clone, Default)]
 pub struct ReplayWindow {
     max_seq: u32,
-    bitmap: u64,
+    bitmap: u128,
     initialized: bool,
 }
 
@@ -199,7 +200,7 @@ impl ReplayWindow {
         }
         if seq > self.max_seq {
             let shift = seq - self.max_seq;
-            if shift >= 64 {
+            if shift >= 128 {
                 self.bitmap = 1;
             } else {
                 self.bitmap = (self.bitmap << shift) | 1;
@@ -208,10 +209,10 @@ impl ReplayWindow {
             return true;
         }
         let diff = self.max_seq - seq;
-        if diff >= 64 {
+        if diff >= 128 {
             return false;
         }
-        let mask = 1u64 << diff;
+        let mask = 1u128 << diff;
         if self.bitmap & mask != 0 {
             return false;
         }

@@ -16,44 +16,41 @@ class PreferencesRepo(context: Context) {
     private val poolFile = File(context.filesDir, "resolvers_pool.txt")
 
     companion object {
-        private val IPV4_RE = Regex("""^(\d{1,3}\.){3}\d{1,3}(:\d{1,5})?$""")
+        private val IPV4_EXTRACT_RE = Regex("""\b(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?::(\d{1,5}))?\b""")
         private val IPV6_RE = Regex("""^(\[[0-9a-fA-F:]+\](:\d{1,5})?|[0-9a-fA-F:]+:[0-9a-fA-F:]+)$""")
 
         /**
-         * Parses a free-form resolver list file (`.txt`, `.csv`, pasted text) ignoring comments,
-         * blank lines, and invalid tokens while preserving order and deduplicating.
+         * Parses any resolver list file (`.txt`, `.csv`, Windows CRLF + UTF-8 BOM, scanner output)
+         * extracting valid IPv4[:port] and IPv6 addresses while ignoring comments and duplicates.
          */
         fun parseResolverText(raw: String): List<String> {
             val out = LinkedHashSet<String>()
-            for (line in raw.lineSequence()) {
-                val stripped = line.substringBefore('#').substringBefore(';').trim()
+            val cleaned = raw.removePrefix("\uFEFF")
+            for (line in cleaned.lineSequence()) {
+                val stripped = line.removePrefix("\uFEFF").substringBefore('#').substringBefore(';').trim()
                 if (stripped.isEmpty()) continue
-                for (tok in stripped.split(',', ' ', '\t')) {
-                    val item = tok.trim()
-                    if (item.isEmpty()) continue
-                    if (isValidResolverToken(item)) {
-                        out.add(item)
+                var matchedV4 = false
+                for (m in IPV4_EXTRACT_RE.findAll(stripped)) {
+                    val ip = m.groupValues[1]
+                    val portStr = m.groupValues[2]
+                    if (ip.split('.').all { it.toIntOrNull() in 0..255 }) {
+                        val portOk = portStr.isEmpty() || (portStr.toIntOrNull() in 1..65535)
+                        if (portOk) {
+                            out.add(if (portStr.isNotEmpty() && portStr != "53") "$ip:$portStr" else ip)
+                            matchedV4 = true
+                        }
+                    }
+                }
+                if (!matchedV4) {
+                    for (tok in stripped.split(',', ' ', '\t')) {
+                        val item = tok.trim()
+                        if (item.isNotEmpty() && IPV6_RE.matches(item)) {
+                            out.add(item)
+                        }
                     }
                 }
             }
             return out.toList()
-        }
-
-        private fun isValidResolverToken(s: String): Boolean {
-            if (IPV4_RE.matches(s)) {
-                val ipPart = s.substringBefore(':')
-                val okOctets = ipPart.split('.').all { it.toIntOrNull() in 0..255 }
-                if (!okOctets) return false
-                if (s.contains(':')) {
-                    val port = s.substringAfter(':').toIntOrNull() ?: return false
-                    return port in 1..65535
-                }
-                return true
-            }
-            if (IPV6_RE.matches(s)) {
-                return true
-            }
-            return false
         }
     }
 
@@ -180,14 +177,14 @@ class PreferencesRepo(context: Context) {
                 carrierOverride = o.optString("carrierOverride", ""),
                 encodingOverride = o.optString("encodingOverride", ""),
                 modeOverride = o.optString("modeOverride", ""),
-                pipeline = o.optInt("pipeline", 16).coerceIn(1, 48),
-                idlePollMs = o.optInt("idlePollMs", 500).coerceIn(100, 5000),
+                pipeline = o.optInt("pipeline", 24).coerceIn(1, 64),
+                idlePollMs = o.optInt("idlePollMs", 400).coerceIn(100, 5000),
                 enableFec = o.optBoolean("enableFec", true),
                 enableCompression = o.optBoolean("enableCompression", true),
                 tcpDns = o.optBoolean("tcpDns", false),
                 ednsUdpSize = o.optInt("ednsUdpSize", 1232).coerceIn(512, 4096),
                 autoReconnect = o.optBoolean("autoReconnect", true),
-                poolMode = if (o.optString("poolMode") == "multi") PoolMode.MULTI else PoolMode.PINNED,
+                poolMode = if (o.optString("poolMode") == "pinned") PoolMode.PINNED else PoolMode.MULTI,
                 autoDiscover = o.optBoolean("autoDiscover", true),
                 remoteDns = o.optString("remoteDns", "1.1.1.1:53"),
                 tunMtu = o.optInt("tunMtu", 1400).coerceIn(1200, 1500),

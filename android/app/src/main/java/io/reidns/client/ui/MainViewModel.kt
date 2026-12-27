@@ -84,7 +84,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _probeError = MutableStateFlow<String?>(null)
     val probeError: StateFlow<String?> = _probeError.asStateFlow()
 
-    private val _selectedProbeCarriers = MutableStateFlow(setOf("txt", "svcb", "null", "https"))
+    private val _selectedProbeCarriers = MutableStateFlow(setOf("txt", "null", "svcb", "https", "aaaa", "a", "cname"))
     val selectedProbeCarriers: StateFlow<Set<String>> = _selectedProbeCarriers.asStateFlow()
 
     private val _installedApps = MutableStateFlow<List<AppEntry>>(emptyList())
@@ -300,8 +300,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return added.size
     }
 
-    /** Replaces the candidate pool from an imported `.txt` file (supports 70–5000+ resolvers). */
-    fun importResolversFromFile(raw: String, fileName: String, replaceExisting: Boolean = true): Result<Int> {
+    /**
+     * Replaces the candidate pool from an imported `.txt` file (supports 70-5000+ resolvers),
+     * clears stale 1-IP pins so the engine immediately uses the imported list, and optionally
+     * starts live scanning right away.
+     */
+    fun importResolversFromFile(
+        raw: String,
+        fileName: String,
+        replaceExisting: Boolean = true,
+        autoScan: Boolean = true
+    ): Result<Int> {
         val parsed = io.reidns.client.data.PreferencesRepo.parseResolverText(raw)
         if (parsed.isEmpty()) {
             return Result.failure(IllegalArgumentException("No valid IPv4/IPv6 resolver addresses found in file"))
@@ -310,6 +319,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _candidateResolvers.value = finalList
         _candidateSourceName.value = fileName
         repo.saveCandidateResolvers(finalList, fileName)
+        // Clear any old single-IP pin so Connect and Multi-AIMD immediately use the imported file!
+        val initialActive = finalList.take(24)
+        _activeResolvers.value = initialActive
+        repo.saveActiveResolvers(initialActive)
+        if (autoScan && activeProfile() != null && ReiDnsNative.loaded) {
+            runProbeScan()
+        }
         return Result.success(parsed.size)
     }
 
@@ -331,7 +347,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateSettings { it.copy(poolMode = mode) }
     }
 
-    fun applyVerifiedAndConnect(results: List<ProbeResult>, maxCount: Int = 5): Int {
+    fun applyVerifiedAndConnect(results: List<ProbeResult>, maxCount: Int = 24): Int {
         val verified = results.filter { it.verified }.map { it.resolver.removeSuffix(":53") }.distinct()
         val chosen = if (verified.isNotEmpty()) {
             verified.take(maxCount)
@@ -402,18 +418,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 candidates.joinToString(","),
                 carriers.joinToString(","),
                 1100,
-                20
+                24
             )
             progressPoller.cancel()
             val parsed = parseProbeResults(raw)
             _probeResults.value = parsed.first
             _probeError.value = parsed.second
+            val verifiedIps = parsed.first.filter { it.verified }.map { it.resolver.removeSuffix(":53") }.distinct()
+            if (verifiedIps.isNotEmpty()) {
+                val activeList = verifiedIps.take(24)
+                _activeResolvers.value = activeList
+                repo.saveActiveResolvers(activeList)
+            }
             _probeProgress.value = ProbeProgress(
                 running = false,
                 total = candidates.size,
                 done = parsed.first.size,
                 alive = parsed.first.count { it.reachable },
-                verified = parsed.first.count { it.verified },
+                verified = verifiedIps.size,
                 phase = "done"
             )
             _probing.value = false
@@ -557,7 +579,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             dnsErrors = o.optLong("dns_errors", 0L),
             truncatedReplies = o.optLong("truncated_replies", 0L),
             serverRefused = o.optLong("server_refused", 0L),
-            poolMode = o.optString("pool_mode", "pinned"),
+            poolMode = o.optString("pool_mode", "multi"),
             verifiedResolvers = o.optInt("verified_resolvers", 0),
             candidateCount = o.optInt("candidate_count", 0),
             standbyResolvers = o.optInt("standby_resolvers", 0),

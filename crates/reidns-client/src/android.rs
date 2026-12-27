@@ -293,7 +293,7 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeGet
                 dns_errors: 0,
                 truncated_replies: 0,
                 server_refused: 0,
-                pool_mode: "pinned".into(),
+                pool_mode: "multi".into(),
                 verified_resolvers: 0,
                 candidate_count: 0,
                 standby_resolvers: 0,

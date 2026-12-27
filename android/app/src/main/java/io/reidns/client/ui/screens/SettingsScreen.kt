@@ -74,6 +74,7 @@ fun SettingsScreen(
     var mtuText by remember(settings.tunMtu) { mutableStateOf(settings.tunMtu.toString()) }
     var pipeText by remember(settings.pipeline) { mutableStateOf(settings.pipeline.toString()) }
     var pollText by remember(settings.idlePollMs) { mutableStateOf(settings.idlePollMs.toString()) }
+    var showAdvancedCarrier by remember { mutableStateOf(settings.carrierOverride.isNotBlank() && settings.carrierOverride != "auto") }
 
     Column(
         modifier = Modifier
@@ -158,19 +159,41 @@ fun SettingsScreen(
         BentoCard(modifier = Modifier.fillMaxWidth()) {
             SectionLabel("TUNNEL ENGINE")
             Spacer(Modifier.height(8.dp))
-            Text("Carrier Override", fontSize = 12.sp, color = SignalColors.TextSecondary)
-            Spacer(Modifier.height(4.dp))
             Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { showAdvancedCarrier = !showAdvancedCarrier }
+                    .padding(vertical = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                (listOf("", "auto") + ALL_CARRIERS).forEach { c ->
-                    val label = if (c.isEmpty()) "URI" else c.uppercase()
-                    FilterChip(
-                        selected = settings.carrierOverride == c,
-                        onClick = { onUpdate { s -> s.copy(carrierOverride = c) } },
-                        label = { Text(label, fontSize = 10.sp) }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("DNS Carrier Selection", fontSize = 12.sp, color = SignalColors.TextPrimary)
+                    Text(
+                        if (settings.carrierOverride.isBlank() || settings.carrierOverride == "auto")
+                            "Automatic per resolver (recommended — managed by DNS engine)"
+                        else
+                            "Manual override: ${settings.carrierOverride.uppercase()}",
+                        fontSize = 10.sp,
+                        color = SignalColors.TextMuted
                     )
+                }
+                Text(if (showAdvancedCarrier) "Hide" else "Override", fontSize = 11.sp, color = SignalColors.Ice)
+            }
+            if (showAdvancedCarrier) {
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    (listOf("", "auto") + ALL_CARRIERS).forEach { c ->
+                        val label = if (c.isEmpty()) "AUTO" else c.uppercase()
+                        FilterChip(
+                            selected = settings.carrierOverride == c,
+                            onClick = { onUpdate { s -> s.copy(carrierOverride = c) } },
+                            label = { Text(label, fontSize = 10.sp) }
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
@@ -201,11 +224,11 @@ fun SettingsScreen(
                     value = pipeText,
                     onValueChange = {
                         pipeText = it
-                        it.toIntOrNull()?.takeIf { v -> v in 1..48 }?.let { v ->
+                        it.toIntOrNull()?.takeIf { v -> v in 1..64 }?.let { v ->
                             onUpdate { s -> s.copy(pipeline = v) }
                         }
                     },
-                    label = { Text("Pipeline (1-48)") },
+                    label = { Text("Pipeline (1-64)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     modifier = Modifier.weight(1f)
