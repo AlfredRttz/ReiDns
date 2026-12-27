@@ -85,14 +85,19 @@ impl ServerConfig {
 
     pub fn load_identity_key(&self) -> Result<SigningKey, String> {
         let path = Path::new(&self.identity_key_file);
-        let raw = fs::read_to_string(path).map_err(|e| format!("read key {}: {e}", path.display()))?;
-        let decoded = URL_SAFE_NO_PAD
+        let mut raw = fs::read_to_string(path).map_err(|e| format!("read key {}: {e}", path.display()))?;
+        let mut decoded = URL_SAFE_NO_PAD
             .decode(raw.trim())
             .map_err(|_| "invalid base64url identity key".to_string())?;
-        let seed: [u8; 32] = decoded
+        raw.clear();
+        let mut seed: [u8; 32] = decoded
+            .as_slice()
             .try_into()
             .map_err(|_| "identity key must decode to 32 bytes".to_string())?;
-        Ok(SigningKey::from_bytes(&seed))
+        decoded.fill(0);
+        let key = SigningKey::from_bytes(&seed);
+        seed.fill(0);
+        Ok(key)
     }
 
     pub fn client_uri(&self, pubkey: [u8; 32]) -> ClientUri {

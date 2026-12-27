@@ -293,10 +293,10 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeGet
                 dns_errors: 0,
                 truncated_replies: 0,
                 server_refused: 0,
-                pool_mode: "multi".into(),
                 verified_resolvers: 0,
                 candidate_count: 0,
                 standby_resolvers: 0,
+                transport: "UDP".into(),
                 last_error: String::new(),
             });
         serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into())
@@ -437,6 +437,26 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeBui
     }))
     .unwrap_or_default();
     to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeUpdateSystemDns(
+    mut env: JNIEnv,
+    _cls: JClass,
+    dns_csv: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let raw = jstr_to_string(&mut env, &dns_csv);
+        let list: Vec<std::net::SocketAddr> = raw
+            .split(|c| c == ',' || c == '\n' || c == ' ')
+            .filter_map(|s| crate::config::parse_resolver_addr(s).ok())
+            .collect();
+        if let Ok(g) = state().engine.lock() {
+            if let Some(eng) = g.as_ref() {
+                eng.tunnel.client.update_system_dns(list);
+            }
+        }
+    }));
 }
 
 #[no_mangle]

@@ -116,7 +116,7 @@ fun SplitTunnelScreen(
                                     s.copy(splitApps = next)
                                 }
                             },
-                        borderColor = if (checked) SignalColors.Mint.copy(alpha = 0.5f) else SignalColors.Border
+                        borderColor = if (checked) SignalColors.Coffee.copy(alpha = 0.55f) else SignalColors.Border
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -141,7 +141,7 @@ fun SplitTunnelScreen(
                                         s.copy(splitApps = next)
                                     }
                                 },
-                                colors = CheckboxDefaults.colors(checkedColor = SignalColors.Mint)
+                                colors = CheckboxDefaults.colors(checkedColor = SignalColors.CoffeeDeep, checkmarkColor = SignalColors.TextPrimary)
                             )
                         }
                     }

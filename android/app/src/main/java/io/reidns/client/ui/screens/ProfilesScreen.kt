@@ -114,7 +114,7 @@ fun ProfilesScreen(
                         showManualDialog = true
                     },
                     shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = SignalColors.Mint, contentColor = SignalColors.Void)
+                    colors = ButtonDefaults.buttonColors(containerColor = SignalColors.CoffeeDeep, contentColor = SignalColors.TextPrimary)
                 ) {
                     Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
@@ -142,7 +142,7 @@ fun ProfilesScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable { onImportResolversFile() },
-            borderColor = SignalColors.Mint.copy(alpha = 0.4f)
+            borderColor = SignalColors.Coffee.copy(alpha = 0.45f)
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -158,7 +158,7 @@ fun ProfilesScreen(
                         fontFamily = FontFamily.Monospace
                     )
                 }
-                Icon(Icons.Rounded.FolderOpen, contentDescription = "Import .txt", tint = SignalColors.Mint, modifier = Modifier.size(20.dp))
+                Icon(Icons.Rounded.FolderOpen, contentDescription = "Import .txt", tint = SignalColors.Coffee, modifier = Modifier.size(20.dp))
             }
         }
 
@@ -182,7 +182,7 @@ fun ProfilesScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onSelect(p.id) },
-                        borderColor = if (isActive) SignalColors.Mint.copy(alpha = 0.65f) else SignalColors.Border
+                        borderColor = if (isActive) SignalColors.Coffee.copy(alpha = 0.65f) else SignalColors.Border
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -195,7 +195,7 @@ fun ProfilesScreen(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 if (isActive) {
-                                    Icon(Icons.Rounded.CheckCircle, contentDescription = "Active", tint = SignalColors.Mint, modifier = Modifier.size(18.dp))
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = "Active", tint = SignalColors.Coffee, modifier = Modifier.size(18.dp))
                                 }
                                 Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SignalColors.TextPrimary)
                             }
@@ -243,7 +243,7 @@ fun ProfilesScreen(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             SignalBadge(p.carrier.uppercase(), SignalColors.Ice)
                             SignalBadge(p.encoding.uppercase(), SignalColors.TextSecondary)
-                            SignalBadge(p.mode.uppercase(), if (p.mode == "stealth") SignalColors.Amber else SignalColors.Mint)
+                            SignalBadge(p.mode.uppercase(), if (p.mode == "stealth") SignalColors.Amber else SignalColors.Coffee)
                             if (p.fingerprint.isNotBlank()) {
                                 SignalBadge("#${p.fingerprint}", SignalColors.TextMuted)
                             }

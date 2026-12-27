@@ -267,4 +267,4 @@ jobs:
           fi
           gh release create "$TAG" dist/*.apk dist/reidns-* dist/SHA256SUMS.txt \
             --title "ReiDns v${VER} - Build #${GITHUB_RUN_NUMBER}" \
-            --notes "ReiDns v${VER}: per-resolver AIMD multi-path pooling (Slipstream/Cotten-style), background live .txt pool expansion, late-reply acceptance table (fixes 1s cooldown storm), 128-bit replay window, per-resolver auto-carrier (NULL>TXT>SVCB>HTTPS), LZ4 super-packing on server (3x-10x faster web/JSON), BOM/regex .txt import on Tunnel/Profiles/Resolver Lab, and permanent release signing (${CERT_LINE:-verified})."
+            --notes "ReiDns v${VER}: unified Sticky-Primary + Adaptive Multi-AIMD engine (removed slow Pinned mode & selector), 5-wave operator rescue (system DNS priority + multi-carrier + stealth/no-EDNS + auto TCP/53 framing), per-resolver carrier rotation & EDNS step-down, broadcast poll wakeup + binary-search LZ4 super-packing (server+client), 512-bit post-AEAD replay window + strict Ed25519 + X25519 contributory check + session-hijack guard, and Dark Espresso Brown Android UI (${CERT_LINE:-verified})."

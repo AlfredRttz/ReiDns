@@ -24,15 +24,14 @@ fn print_help() {
         "ReiDns Client v{VERSION} — Fast encrypted DNS tunnel client (SOCKS5 + HTTP + Scanner)\n\n\
          Usage:\n\
            reidns-client run --uri <reidns://...> [--resolver <ip[:port],...>] [--resolvers-file <list.txt>]\n\
-             --pool-mode <multi|pinned>   Resolver strategy (default: multi AIMD multipath)\n\
              --no-auto-discover           Disable automatic scanning of candidate list\n\
              --socks <127.0.0.1:10808>    Local SOCKS5 listen address (\"off\" disables)\n\
              --http <127.0.0.1:10809>     Local HTTP proxy listen address (\"off\" disables)\n\
              --carrier <auto|txt|null|svcb|https|cname|aaaa|a>\n\
              --enc <base36|base32>\n\
              --mode <speed|stealth>\n\
-             --pipeline <16>              Concurrent DNS queries in flight\n\
-             --idle-poll-ms <500>         Idle keepalive poll interval\n\
+             --pipeline <32>              Max concurrent DNS queries in flight\n\
+             --idle-poll-ms <300>         Idle keepalive poll interval\n\
              --tcp-dns                    Use RFC 1035 TCP/53 framing\n\
              --no-fec                     Disable adaptive Reed-Solomon FEC\n\
              --no-compress                Disable LZ4 compression\n\
@@ -79,17 +78,16 @@ async fn cmd_run(args: &[String]) -> Result<(), String> {
         uri,
         resolvers,
         candidate_resolvers,
-        pool_mode: flag_val(args, "--pool-mode").unwrap_or_else(|| "multi".into()),
         auto_discover: !has_flag(args, "--no-auto-discover"),
         carrier: flag_val(args, "--carrier").unwrap_or_default(),
         encoding: flag_val(args, "--enc").unwrap_or_default(),
         mode: flag_val(args, "--mode").unwrap_or_default(),
         pipeline: flag_val(args, "--pipeline")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(24),
+            .unwrap_or(32),
         idle_poll_ms: flag_val(args, "--idle-poll-ms")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(400),
+            .unwrap_or(300),
         enable_fec: !has_flag(args, "--no-fec"),
         enable_compression: !has_flag(args, "--no-compress"),
         tcp_dns: has_flag(args, "--tcp-dns"),

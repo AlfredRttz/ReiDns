@@ -129,7 +129,8 @@ async fn run_carrier_bench(
         &ack.server_ephem,
         &cli_nonce,
         &ack.server_nonce,
-    );
+    )
+    .map_err(|e| e.to_string())?;
     let allow_compress = ack.flags & FLAG_COMPRESS != 0;
     let allow_fec = ack.flags & FLAG_FEC != 0;
 
@@ -146,7 +147,7 @@ async fn run_carrier_bench(
         *b = (rng_seed >> 33) as u8;
     }
 
-    let mut send_arq = SendTracker::new(allow_fec, 48);
+    let mut send_arq = SendTracker::new(allow_fec, 60);
     let mut recv_arq = RecvTracker::default();
     let mut replay = ReplayWindow::default();
     let mut fec_dec = FecDecoder::default();
@@ -276,7 +277,7 @@ async fn run_carrier_bench(
                 }
                 if let Ok(raw) = parse_data_response(&buf[..n], rid, enc) {
                     if let Ok((pt_type, rsid, rseq)) = parse_data_header(&raw) {
-                        if pt_type == PKT_DATA && rsid == sid && replay.check_and_record(rseq) {
+                        if pt_type == PKT_DATA && rsid == sid && replay.would_accept(rseq) {
                             if let Ok(pt_bytes) = aead_open(
                                 &keys.s2c,
                                 false,
@@ -284,6 +285,7 @@ async fn run_carrier_bench(
                                 &raw[..OUTER_DATA_HDR_LEN],
                                 &raw[OUTER_DATA_HDR_LEN..],
                             ) {
+                                replay.record(rseq);
                                 if let Ok(pt) = DataPlaintext::decode(&pt_bytes) {
                                     recv_arq.record(rseq);
                                     send_arq.on_ack(pt.ack_seq, pt.sack_bits, Instant::now());

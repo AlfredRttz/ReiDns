@@ -14,7 +14,6 @@ import io.reidns.client.model.AppSettings
 import io.reidns.client.model.CarrierProbe
 import io.reidns.client.model.DEFAULT_PUBLIC_RESOLVERS
 import io.reidns.client.model.LogItem
-import io.reidns.client.model.PoolMode
 import io.reidns.client.model.ProbeProgress
 import io.reidns.client.model.ProbeResult
 import io.reidns.client.model.SelfTestReport
@@ -343,10 +342,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repo.saveCandidateResolvers(DEFAULT_PUBLIC_RESOLVERS, "Built-in defaults")
     }
 
-    fun setPoolMode(mode: PoolMode) {
-        updateSettings { it.copy(poolMode = mode) }
-    }
-
     fun applyVerifiedAndConnect(results: List<ProbeResult>, maxCount: Int = 24): Int {
         val verified = results.filter { it.verified }.map { it.resolver.removeSuffix(":53") }.distinct()
         val chosen = if (verified.isNotEmpty()) {
@@ -579,10 +574,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             dnsErrors = o.optLong("dns_errors", 0L),
             truncatedReplies = o.optLong("truncated_replies", 0L),
             serverRefused = o.optLong("server_refused", 0L),
-            poolMode = o.optString("pool_mode", "multi"),
             verifiedResolvers = o.optInt("verified_resolvers", 0),
             candidateCount = o.optInt("candidate_count", 0),
             standbyResolvers = o.optInt("standby_resolvers", 0),
+            transport = o.optString("transport", "UDP"),
             lastError = o.optString("last_error", "")
         )
     }.getOrDefault(Telemetry())

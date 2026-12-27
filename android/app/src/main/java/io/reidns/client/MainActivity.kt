@@ -196,9 +196,9 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                             icon = { Icon(t.icon, contentDescription = t.label) },
                             label = { Text(t.label, fontSize = 11.sp) },
                             colors = NavigationBarItemDefaults.colors(
-                                selectedIconColor = SignalColors.Mint,
-                                selectedTextColor = SignalColors.Mint,
-                                indicatorColor = SignalColors.MintDim,
+                                selectedIconColor = SignalColors.Coffee,
+                                selectedTextColor = SignalColors.Coffee,
+                                indicatorColor = SignalColors.CoffeeDim,
                                 unselectedIconColor = SignalColors.TextMuted,
                                 unselectedTextColor = SignalColors.TextMuted
                             )
@@ -288,7 +288,6 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                         onAddCandidates = vm::addCandidateResolvers,
                         onRemoveCandidate = vm::removeCandidateResolver,
                         onResetCandidates = vm::resetCandidateResolvers,
-                        onPoolModeChange = vm::setPoolMode,
                         onAutoDiscoverChange = { v -> vm.updateSettings { it.copy(autoDiscover = v) } },
                         onClearResults = vm::clearProbeResults,
                         onStartProbe = vm::runProbeScan,

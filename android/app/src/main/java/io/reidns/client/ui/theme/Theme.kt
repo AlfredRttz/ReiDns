@@ -11,32 +11,33 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 
 object SignalColors {
-    val Void = Color(0xFF0A0E14)
-    val Card = Color(0xFF121821)
-    val Elevated = Color(0xFF18212E)
-    val Border = Color(0xFF1E2937)
-    val BorderBright = Color(0xFF2B3B4E)
+    val Void = Color(0xFF120B07)
+    val Card = Color(0xFF1C120C)
+    val Elevated = Color(0xFF281B13)
+    val Border = Color(0xFF3C281C)
+    val BorderBright = Color(0xFF5A3D2B)
 
-    val Mint = Color(0xFF10E5A5)
-    val MintDim = Color(0xFF0A332A)
-    val Amber = Color(0xFFF5A623)
-    val AmberDim = Color(0xFF3A2A0E)
-    val Coral = Color(0xFFFF5A6E)
-    val CoralDim = Color(0xFF3B151D)
-    val Ice = Color(0xFF5FB8FF)
+    val Coffee = Color(0xFFAD7446)
+    val CoffeeDeep = Color(0xFF6E4020)
+    val CoffeeDim = Color(0xFF3A2314)
+    val Amber = Color(0xFFD69A52)
+    val AmberDim = Color(0xFF38230E)
+    val Coral = Color(0xFFD95B5B)
+    val CoralDim = Color(0xFF381715)
+    val Ice = Color(0xFFC2A382)
 
-    val TextPrimary = Color(0xFFEEF3F8)
-    val TextSecondary = Color(0xFF8FA0B5)
-    val TextMuted = Color(0xFF5E7188)
+    val TextPrimary = Color(0xFFF5EDE5)
+    val TextSecondary = Color(0xFFBFA894)
+    val TextMuted = Color(0xFF836C5A)
 }
 
-private val ObsidianScheme = darkColorScheme(
-    primary = SignalColors.Mint,
-    onPrimary = Color(0xFF032319),
-    primaryContainer = SignalColors.MintDim,
-    onPrimaryContainer = SignalColors.Mint,
+private val EspressoScheme = darkColorScheme(
+    primary = SignalColors.Coffee,
+    onPrimary = SignalColors.Void,
+    primaryContainer = SignalColors.CoffeeDim,
+    onPrimaryContainer = SignalColors.Coffee,
     secondary = SignalColors.Amber,
-    onSecondary = Color(0xFF291A00),
+    onSecondary = Color(0xFF261606),
     secondaryContainer = SignalColors.AmberDim,
     onSecondaryContainer = SignalColors.Amber,
     tertiary = SignalColors.Ice,
@@ -50,7 +51,7 @@ private val ObsidianScheme = darkColorScheme(
     outlineVariant = SignalColors.BorderBright,
     error = SignalColors.Coral,
     errorContainer = SignalColors.CoralDim,
-    onError = Color(0xFF2D0409)
+    onError = Color(0xFF2D0A09)
 )
 
 private val ReiTypography = Typography(
@@ -90,7 +91,7 @@ private val ReiTypography = Typography(
 @Composable
 fun ReiDnsTheme(content: @Composable () -> Unit) {
     MaterialTheme(
-        colorScheme = ObsidianScheme,
+        colorScheme = EspressoScheme,
         typography = ReiTypography,
         content = content
     )

@@ -994,10 +994,7 @@ fn run_tun_thread(
                     .len()
                     .min(sock.send_capacity() - sock.send_queue());
                 if take > 0 {
-                    let mut slice = Vec::with_capacity(take);
-                    for _ in 0..take {
-                        slice.push(flow.down_pending.pop_front().unwrap());
-                    }
+                    let slice: Vec<u8> = flow.down_pending.drain(..take).collect();
                     if let Ok(sent) = sock.send_slice(&slice) {
                         for b in slice.into_iter().skip(sent).rev() {
                             flow.down_pending.push_front(b);

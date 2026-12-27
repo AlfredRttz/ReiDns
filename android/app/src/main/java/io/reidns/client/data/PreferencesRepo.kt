@@ -3,7 +3,6 @@ package io.reidns.client.data
 import android.content.Context
 import io.reidns.client.model.AppSettings
 import io.reidns.client.model.DEFAULT_PUBLIC_RESOLVERS
-import io.reidns.client.model.PoolMode
 import io.reidns.client.model.ServerProfile
 import io.reidns.client.model.SplitMode
 import io.reidns.client.model.TunnelMode
@@ -177,14 +176,13 @@ class PreferencesRepo(context: Context) {
                 carrierOverride = o.optString("carrierOverride", ""),
                 encodingOverride = o.optString("encodingOverride", ""),
                 modeOverride = o.optString("modeOverride", ""),
-                pipeline = o.optInt("pipeline", 24).coerceIn(1, 64),
-                idlePollMs = o.optInt("idlePollMs", 400).coerceIn(100, 5000),
+                pipeline = o.optInt("pipeline", 32).coerceIn(1, 96),
+                idlePollMs = o.optInt("idlePollMs", 300).coerceIn(100, 5000),
                 enableFec = o.optBoolean("enableFec", true),
                 enableCompression = o.optBoolean("enableCompression", true),
                 tcpDns = o.optBoolean("tcpDns", false),
                 ednsUdpSize = o.optInt("ednsUdpSize", 1232).coerceIn(512, 4096),
                 autoReconnect = o.optBoolean("autoReconnect", true),
-                poolMode = if (o.optString("poolMode") == "pinned") PoolMode.PINNED else PoolMode.MULTI,
                 autoDiscover = o.optBoolean("autoDiscover", true),
                 remoteDns = o.optString("remoteDns", "1.1.1.1:53"),
                 tunMtu = o.optInt("tunMtu", 1400).coerceIn(1200, 1500),
@@ -217,7 +215,6 @@ class PreferencesRepo(context: Context) {
             put("tcpDns", s.tcpDns)
             put("ednsUdpSize", s.ednsUdpSize)
             put("autoReconnect", s.autoReconnect)
-            put("poolMode", s.poolMode.id)
             put("autoDiscover", s.autoDiscover)
             put("remoteDns", s.remoteDns)
             put("tunMtu", s.tunMtu)
@@ -243,7 +240,6 @@ class PreferencesRepo(context: Context) {
             put("resolvers", JSONArray(resolvers))
             put("candidate_resolvers", JSONArray(candidateResolvers))
             put("system_dns", JSONArray(systemDns))
-            put("pool_mode", s.poolMode.id)
             put("auto_discover", s.autoDiscover)
             put("carrier", s.carrierOverride)
             put("encoding", s.encodingOverride)

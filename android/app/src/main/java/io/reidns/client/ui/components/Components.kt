@@ -145,7 +145,7 @@ fun SegmentedModeSwitch(
                 ) {
                     Text(
                         text = label,
-                        color = if (selected) SignalColors.Mint else SignalColors.TextSecondary,
+                        color = if (selected) SignalColors.Coffee else SignalColors.TextSecondary,
                         fontSize = 12.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                         fontFamily = FontFamily.Monospace
@@ -232,7 +232,7 @@ fun DualSparkline(
                 )
             }
 
-            drawSeries(rxSamples, SignalColors.Mint, fill = true)
+            drawSeries(rxSamples, SignalColors.Coffee, fill = true)
             drawSeries(txSamples, SignalColors.Amber, fill = false)
         }
         if (peakLabel.isNotEmpty()) {

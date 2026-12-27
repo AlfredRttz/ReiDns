@@ -102,11 +102,15 @@ impl Carrier {
             // Priority(2) + TargetRoot(1) + SvcParamKey(2) + SvcParamLen(2) = 7 bytes overhead.
             Carrier::Svcb | Carrier::Https => avail.saturating_sub(7),
             Carrier::Cname => {
-                // Single CNAME target name max 253 chars, minus trailing root/dot safety.
+                // Single CNAME target name max 253 chars (with 1 dot per 63-char label + root safety).
                 let usable = avail.min(MAX_QNAME_LEN - 2);
+                let usable_chars = (usable / 64) * 63 + (usable % 64).min(63);
                 match enc {
-                    LabelEncoding::Base32 => (usable * 5) / 8,
-                    LabelEncoding::Base36 => (((usable as u64) * 5169) / 1000 / 8) as usize - 1,
+                    LabelEncoding::Base32 => (usable_chars * 5) / 8,
+                    LabelEncoding::Base36 => {
+                        ((((usable_chars as u64) * 5169) / 1000) / 8)
+                            .saturating_sub(1) as usize
+                    }
                 }
             }
             Carrier::Aaaa => {

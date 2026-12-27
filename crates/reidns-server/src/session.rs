@@ -3,13 +3,13 @@ use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 use reidns_proto::arq::{RecvTracker, SendTracker, StreamReassembler};
 use reidns_proto::crypto::{
-    aead_open, aead_seal, derive_session_keys, generate_x25519_keypair, sign_handshake,
+    aead_open, aead_seal, ct_eq, derive_session_keys, generate_x25519_keypair, sign_handshake,
     ReplayWindow, SessionKeys,
 };
 use reidns_proto::fec::FecDecoder;
 use reidns_proto::frame::{
-    encode_data_header, encode_subframes, decode_subframes, parse_data_header, DataPlaintext,
-    Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS, FLAG_FEC, INNER_HDR_LEN,
+    decode_subframes, encode_data_header, encode_subframes, lz4_max_pack_len, parse_data_header,
+    DataPlaintext, Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS, FLAG_FEC, INNER_HDR_LEN,
     OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
 };
 use std::collections::{HashMap, VecDeque};
@@ -23,7 +23,7 @@ use tokio::sync::{Mutex, Notify};
 
 const STREAM_RX_BUF_CAP: usize = 512 * 1024;
 const STREAM_IN_BUF_CAP: usize = 1024 * 1024;
-const MAX_RWND_PKTS: u16 = 48;
+const MAX_RWND_PKTS: u16 = 60;
 
 #[derive(Default)]
 pub struct ServerStats {
@@ -143,15 +143,15 @@ impl Session {
         identity: &SigningKey,
         cfg: Arc<ServerConfig>,
         stats: Arc<ServerStats>,
-    ) -> Arc<Self> {
+    ) -> Option<Arc<Self>> {
         let (server_secret, server_ephem) = generate_x25519_keypair();
         let mut server_nonce = [0u8; 8];
         OsRng.fill_bytes(&mut server_nonce);
 
         let allow_compress = cfg.enable_compression && (hello.flags & FLAG_COMPRESS != 0);
         let allow_fec = cfg.enable_fec && (hello.flags & FLAG_FEC != 0);
-        let max_down = (hello.max_down as usize)
-            .clamp(128, cfg.max_udp_payload as usize);
+        // Allow up to 4096B for TCP/53 framing; UDP replies are still capped by `max_udp_payload` per query.
+        let max_down = (hello.max_down as usize).clamp(128, (cfg.max_udp_payload as usize).max(4096));
         let mut ack_flags = 0u8;
         if allow_compress {
             ack_flags |= FLAG_COMPRESS;
@@ -160,17 +160,18 @@ impl Session {
             ack_flags |= FLAG_FEC;
         }
 
-        let signature = sign_handshake(
-            identity,
+        let keys = derive_session_keys(
+            &server_secret,
+            &hello.client_ephem,
             hello.session_id,
             &hello.client_ephem,
             &server_ephem,
             &hello.client_nonce,
             &server_nonce,
-        );
-        let keys = derive_session_keys(
-            &server_secret,
-            &hello.client_ephem,
+        )
+        .ok()?;
+        let signature = sign_handshake(
+            identity,
             hello.session_id,
             &hello.client_ephem,
             &server_ephem,
@@ -188,7 +189,7 @@ impl Session {
             signature,
         };
 
-        Arc::new(Self {
+        Some(Arc::new(Self {
             id: hello.session_id,
             inner: Mutex::new(SessionInner {
                 keys,
@@ -196,7 +197,7 @@ impl Session {
                 cached_hello_ack,
                 replay: ReplayWindow::default(),
                 recv_arq: RecvTracker::default(),
-                send_arq: SendTracker::new(allow_fec, 48),
+                send_arq: SendTracker::new(allow_fec, MAX_RWND_PKTS as usize),
                 fec_dec: FecDecoder::default(),
                 allow_compress,
                 allow_fec,
@@ -213,13 +214,13 @@ impl Session {
             closing: AtomicBool::new(false),
             stats,
             cfg,
-        })
+        }))
     }
 
     pub async fn match_hello_retry(&self, hello_raw: &[u8]) -> Option<HelloAck> {
         let h = *blake3::hash(hello_raw).as_bytes();
         let mut guard = self.inner.lock().await;
-        if guard.cached_hello_hash == h && !guard.closed {
+        if ct_eq(&guard.cached_hello_hash, &h) && !guard.closed {
             guard.last_seen = Instant::now();
             return Some(guard.cached_hello_ack.clone());
         }
@@ -266,12 +267,14 @@ impl Session {
             if guard.closed {
                 return Err(());
             }
-            if !guard.replay.check_and_record(seq) {
+            // Only check replay window read-only before AEAD verification so spoofed packets cannot poison it.
+            if !guard.replay.would_accept(seq) {
                 return Err(());
             }
             let ct = &pkt[OUTER_DATA_HDR_LEN..];
             let pt_bytes = aead_open(&guard.keys.c2s, true, seq, &pkt[..OUTER_DATA_HDR_LEN], ct)
                 .map_err(|_| ())?;
+            guard.replay.record(seq);
             let pt = DataPlaintext::decode(&pt_bytes).map_err(|_| ())?;
             guard.recv_arq.record(seq);
             guard.send_arq.on_ack(pt.ack_seq, pt.sack_bits, now);
@@ -504,17 +507,24 @@ impl Session {
             if st.tx_buf.len() + data.len() <= STREAM_RX_BUF_CAP {
                 let was_empty = st.tx_buf.is_empty();
                 st.tx_buf.extend(data);
+                let queued_total = st.tx_buf.len();
+                let ring_len = guard.ready_ring.len();
                 if was_empty {
                     guard.ready_ring.push_back(stream_id);
                 }
                 drop(guard);
-                self.notify.notify_one();
+                // Wake ALL sleeping poll queries when a burst arrives so full DNS replies fly in parallel!
+                if queued_total > 900 || ring_len > 1 {
+                    self.notify.notify_waiters();
+                } else {
+                    self.notify.notify_one();
+                }
                 return true;
             }
             drop(guard);
             // Backpressure: wait briefly for client polls to drain this stream.
-            self.notify.notify_one();
-            tokio::time::sleep(Duration::from_millis(5)).await;
+            self.notify.notify_waiters();
+            tokio::time::sleep(Duration::from_millis(4)).await;
         }
     }
 
@@ -530,7 +540,10 @@ impl Session {
 
     async fn has_outbound_work(&self) -> bool {
         let guard = self.inner.lock().await;
-        !guard.ctrl_queue.is_empty() || !guard.ready_ring.is_empty() || guard.need_ack
+        !guard.ctrl_queue.is_empty()
+            || !guard.ready_ring.is_empty()
+            || guard.need_ack
+            || guard.send_arq.has_retransmit_ready(Instant::now())
     }
 
     /// Packs a single encrypted response packet fitting within `max_carrier_payload`,
@@ -639,34 +652,18 @@ impl Session {
                         let budget = max_body - used - 9;
                         let quantum = if spins > 0 { budget.min(512) } else { budget };
                         let mut take = st.tx_buf.len().min(quantum);
-                        // LZ4-aware super-packing: for single-stream downloads, greedily pack up to
-                        // 4x budget when LZ4 shrinks it back inside `max_body` (3x-10x web speedup,
+                        // LZ4-aware super-packing: binary-search up to 5x budget (max 4096B) whenever LZ4 shrinks
+                        // the chunk back inside `max_body` (massive speedup for HTML/JSON/CSS/TLS headers,
                         // 100% wire-compatible with v0.1+ clients whose decode cap is 16 KiB).
-                        if spins == 0
-                            && allow_compress
-                            && st.tx_buf.len() > budget
-                            && frames.is_empty()
-                        {
-                            let try_cap = st.tx_buf.len().min((budget * 4).min(4096));
-                            let mut probe: Vec<u8> = st.tx_buf.iter().take(try_cap).copied().collect();
+                        if allow_compress && st.tx_buf.len() > budget && frames.is_empty() {
+                            let try_cap = st.tx_buf.len().min((budget * 5).min(4096));
+                            let probe: Vec<u8> = st.tx_buf.iter().take(try_cap).copied().collect();
                             let max_raw_body = max_body.saturating_sub(24);
-                            while probe.len() > budget {
-                                let comp_len = reidns_proto::frame::lz4_compressed_len(&probe);
-                                if comp_len <= max_raw_body {
-                                    take = probe.len();
-                                    break;
-                                }
-                                let next = (probe.len() * 3) / 4;
-                                if next <= budget {
-                                    break;
-                                }
-                                probe.truncate(next);
+                            if max_raw_body > budget {
+                                take = lz4_max_pack_len(&probe, take, max_raw_body);
                             }
                         }
-                        let mut data = Vec::with_capacity(take);
-                        for _ in 0..take {
-                            data.push(st.tx_buf.pop_front().unwrap());
-                        }
+                        let data: Vec<u8> = st.tx_buf.drain(..take).collect();
                         let off = st.tx_offset;
                         st.tx_offset = st.tx_offset.saturating_add(take as u32);
                         let f = SubFrame::StreamData {
@@ -725,6 +722,10 @@ impl Session {
             }
         }
 
+        if guard.send_arq.needs_rekey() {
+            guard.closed = true;
+            return None;
+        }
         let body = encode_subframes(&frames);
         let seq = guard.send_arq.alloc_seq();
         if let Some(fec_raw) = raw_for_fec {

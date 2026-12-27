@@ -35,8 +35,6 @@ pub struct ClientConfig {
     pub candidate_resolvers: Vec<String>,
     /// Phone's current network DNS servers (discovered locally, tried first during auto-discovery).
     pub system_dns: Vec<String>,
-    /// Resolver scheduling mode: `"pinned"` (stable best resolver + instant failover) or `"multi"`.
-    pub pool_mode: String,
     /// Automatically scan candidate list to find handshake-verified live resolvers on connect/failure.
     pub auto_discover: bool,
     /// Carrier override (`"auto"` or `"txt"|"null"|"svcb"|"https"|"cname"|"aaaa"|"a"`).
@@ -83,13 +81,12 @@ impl Default for ClientConfig {
             resolvers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
             candidate_resolvers: Vec::new(),
             system_dns: Vec::new(),
-            pool_mode: "multi".into(),
             auto_discover: true,
             carrier: String::new(),
             encoding: String::new(),
             mode: String::new(),
-            pipeline: 24,
-            idle_poll_ms: 400,
+            pipeline: 32,
+            idle_poll_ms: 300,
             enable_fec: true,
             enable_compression: true,
             tcp_dns: false,
@@ -106,21 +103,13 @@ impl Default for ClientConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PoolMode {
-    /// Stick to the fastest healthy verified resolver for rock-solid RTT and instant failover.
-    Pinned,
-    /// Spread queries across healthy verified resolvers with close RTT.
-    Multi,
-}
-
 #[derive(Debug, Clone)]
 pub struct ResolvedProfile {
     pub uri: ClientUri,
     pub pubkey_tag: [u8; 4],
+    pub system_dns: Vec<SocketAddr>,
     pub resolvers: Vec<SocketAddr>,
     pub candidate_resolvers: Vec<SocketAddr>,
-    pub pool_mode: PoolMode,
     pub auto_discover: bool,
     pub carrier: Option<Carrier>,
     pub encoding: LabelEncoding,
@@ -138,6 +127,18 @@ pub struct ResolvedProfile {
 impl ClientConfig {
     pub fn resolve(&self) -> Result<ResolvedProfile, String> {
         let uri = ClientUri::parse(&self.uri).map_err(|e| format!("invalid URI: {e}"))?;
+        let mut system_dns = Vec::new();
+        for raw in &self.system_dns {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(sa) = parse_resolver_addr(trimmed) {
+                if !system_dns.contains(&sa) {
+                    system_dns.push(sa);
+                }
+            }
+        }
         let mut resolvers = Vec::new();
         for raw in &self.resolvers {
             let trimmed = raw.trim();
@@ -175,11 +176,6 @@ impl ClientConfig {
                 return Err("at least one resolver is required".into());
             }
         }
-        let pool_mode = if self.pool_mode.trim().eq_ignore_ascii_case("pinned") {
-            PoolMode::Pinned
-        } else {
-            PoolMode::Multi
-        };
 
         let carrier_raw = self.carrier.trim().to_ascii_lowercase();
         let carrier = if carrier_raw.is_empty() {
@@ -221,14 +217,14 @@ impl ClientConfig {
         Ok(ResolvedProfile {
             uri,
             pubkey_tag,
+            system_dns,
             resolvers,
             candidate_resolvers,
-            pool_mode,
             auto_discover: self.auto_discover,
             carrier,
             encoding,
             stealth,
-            pipeline: self.pipeline.clamp(1, 64),
+            pipeline: self.pipeline.clamp(1, 96),
             idle_poll_ms: self.idle_poll_ms.clamp(100, 5000),
             enable_fec: self.enable_fec,
             enable_compression: self.enable_compression,

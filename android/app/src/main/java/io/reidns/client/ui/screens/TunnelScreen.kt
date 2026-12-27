@@ -118,7 +118,7 @@ fun TunnelScreen(
 
     val accentColor by animateColorAsState(
         targetValue = when {
-            telemetry.isConnected -> SignalColors.Mint
+            telemetry.isConnected -> SignalColors.Coffee
             telemetry.isBusy -> SignalColors.Amber
             telemetry.state == "error" -> SignalColors.Coral
             else -> SignalColors.TextMuted
@@ -226,7 +226,7 @@ fun TunnelScreen(
                 }
                 if (profile != null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SignalBadge(text = activePreset.uppercase(), accent = SignalColors.Mint)
+                        SignalBadge(text = activePreset.uppercase(), accent = SignalColors.Coffee)
                         SignalBadge(
                             text = if (settings.carrierOverride.isBlank() || settings.carrierOverride == "auto") "AUTO" else settings.carrierOverride.uppercase(),
                             accent = SignalColors.Ice
@@ -276,7 +276,7 @@ fun TunnelScreen(
         // Main Signal Power Card
         BentoCard(
             modifier = Modifier.fillMaxWidth(),
-            borderColor = if (telemetry.isConnected) SignalColors.Mint.copy(alpha = 0.5f) else SignalColors.Border
+            borderColor = if (telemetry.isConnected) SignalColors.Coffee.copy(alpha = 0.55f) else SignalColors.Border
         ) {
             SegmentedModeSwitch(
                 options = listOf("vpn" to "VPN TUN", "proxy" to "LOCAL PROXY"),
@@ -323,7 +323,7 @@ fun TunnelScreen(
                             Icon(
                                 imageVector = Icons.Rounded.PowerSettingsNew,
                                 contentDescription = "Connect toggle",
-                                tint = if (telemetry.isConnected) SignalColors.Mint else SignalColors.TextPrimary,
+                                tint = if (telemetry.isConnected) SignalColors.Coffee else SignalColors.TextPrimary,
                                 modifier = Modifier.size(42.dp)
                             )
                             Spacer(Modifier.height(4.dp))
@@ -333,7 +333,7 @@ fun TunnelScreen(
                                     telemetry.isBusy -> "STOP"
                                     else -> "CONNECT"
                                 },
-                                color = if (telemetry.isConnected) SignalColors.Mint else SignalColors.TextSecondary,
+                                color = if (telemetry.isConnected) SignalColors.Coffee else SignalColors.TextSecondary,
                                 fontSize = 11.sp,
                                 fontFamily = FontFamily.Monospace,
                                 fontWeight = FontWeight.SemiBold,
@@ -360,7 +360,7 @@ fun TunnelScreen(
                     } else if (telemetry.isBusy) {
                         "${stateLabel.lowercase().replaceFirstChar { it.uppercase() }} across $candidateCount candidate(s)…"
                     } else {
-                        "$candidateCount IPs ($candidateSourceName) · ${settings.poolMode.label}"
+                        "$candidateCount IPs ($candidateSourceName) · Auto-Adaptive"
                     },
                     color = SignalColors.TextSecondary,
                     fontSize = 11.sp,
@@ -379,7 +379,7 @@ fun TunnelScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Rounded.HealthAndSafety, contentDescription = null, tint = SignalColors.Mint, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.HealthAndSafety, contentDescription = null, tint = SignalColors.Coffee, modifier = Modifier.size(18.dp))
                     Text(
                         text = "TUNNEL HEALTH",
                         color = SignalColors.TextMuted,
@@ -392,14 +392,14 @@ fun TunnelScreen(
                     onClick = onRunHealthCheck,
                     enabled = telemetry.isConnected && !testingHealth,
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, if (telemetry.isConnected) SignalColors.Mint.copy(alpha = 0.5f) else SignalColors.Border)
+                    border = BorderStroke(1.dp, if (telemetry.isConnected) SignalColors.Coffee.copy(alpha = 0.55f) else SignalColors.Border)
                 ) {
                     if (testingHealth) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = SignalColors.Mint)
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = SignalColors.Coffee)
                         Spacer(Modifier.width(6.dp))
-                        Text("Testing…", color = SignalColors.Mint, fontSize = 11.sp)
+                        Text("Testing…", color = SignalColors.Coffee, fontSize = 11.sp)
                     } else {
-                        Text("Run Check", color = if (telemetry.isConnected) SignalColors.Mint else SignalColors.TextMuted, fontSize = 11.sp)
+                        Text("Run Check", color = if (telemetry.isConnected) SignalColors.Coffee else SignalColors.TextMuted, fontSize = 11.sp)
                     }
                 }
             }
@@ -439,7 +439,7 @@ fun TunnelScreen(
                 Column {
                     Text(
                         text = "DOWN ↓",
-                        color = SignalColors.Mint,
+                        color = SignalColors.Coffee,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace
                     )
@@ -489,7 +489,7 @@ fun TunnelScreen(
                 label = "RTT / RTO",
                 value = if (telemetry.rttMs > 0) "${telemetry.rttMs}/${telemetry.rtoMs}ms" else "—",
                 accent = when {
-                    telemetry.rttMs in 1..200 -> SignalColors.Mint
+                    telemetry.rttMs in 1..200 -> SignalColors.Coffee
                     telemetry.rttMs in 201..450 -> SignalColors.Amber
                     telemetry.rttMs > 450 -> SignalColors.Coral
                     else -> SignalColors.TextPrimary
@@ -497,8 +497,8 @@ fun TunnelScreen(
                 modifier = Modifier.weight(1f)
             )
             MetricCell(
-                label = "Carrier / Pipe",
-                value = if (telemetry.activeCarrier.isNotBlank()) "${telemetry.activeCarrier} · ${telemetry.activePipeline.coerceAtLeast(settings.pipeline)}" else "—",
+                label = "Carrier / Link",
+                value = if (telemetry.activeCarrier.isNotBlank()) "${telemetry.activeCarrier} · ${telemetry.transport} · ${telemetry.activePipeline.coerceAtLeast(settings.pipeline)}" else "—",
                 accent = SignalColors.Ice,
                 modifier = Modifier.weight(1f)
             )
@@ -520,7 +520,7 @@ fun TunnelScreen(
             MetricCell(
                 label = "RT / FEC",
                 value = "${telemetry.retransmits} / ${telemetry.fecRecovered}",
-                accent = if (telemetry.fecRecovered > 0) SignalColors.Mint else SignalColors.TextPrimary,
+                accent = if (telemetry.fecRecovered > 0) SignalColors.Coffee else SignalColors.TextPrimary,
                 modifier = Modifier.weight(1f)
             )
             MetricCell(
@@ -567,11 +567,11 @@ fun TunnelScreen(
                 onClick = onImportResolversFile,
                 modifier = Modifier.weight(1f),
                 shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, SignalColors.Mint.copy(alpha = 0.55f))
+                border = BorderStroke(1.dp, SignalColors.Coffee.copy(alpha = 0.55f))
             ) {
-                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Mint)
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Coffee)
                 Spacer(Modifier.width(5.dp))
-                Text("Import .txt", color = SignalColors.Mint, fontSize = 12.sp)
+                Text("Import .txt", color = SignalColors.Coffee, fontSize = 12.sp)
             }
             OutlinedButton(
                 onClick = onOpenResolvers,
@@ -606,7 +606,7 @@ private fun HealthPill(
     detail: String,
     modifier: Modifier
 ) {
-    val accent = if (ok) SignalColors.Mint else SignalColors.Coral
+    val accent = if (ok) SignalColors.Coffee else SignalColors.Coral
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(10.dp),

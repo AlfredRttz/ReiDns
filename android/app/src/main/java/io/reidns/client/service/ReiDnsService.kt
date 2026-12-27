@@ -80,7 +80,13 @@ class ReiDnsService : VpnService() {
         fun readSystemDnsServers(context: Context): List<String> = runCatching {
             val cm = context.getSystemService(ConnectivityManager::class.java) ?: return emptyList()
             val out = LinkedHashSet<String>()
-            for (net in cm.allNetworks) {
+            val orderedNets = buildList {
+                cm.activeNetwork?.let { add(it) }
+                for (n in cm.allNetworks) {
+                    if (n !in this) add(n)
+                }
+            }
+            for (net in orderedNets) {
                 val caps = cm.getNetworkCapabilities(net) ?: continue
                 if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue
                 if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue
@@ -274,8 +280,10 @@ class ReiDnsService : VpnService() {
     private fun scheduleNetworkReset() {
         netDebounceJob?.cancel()
         netDebounceJob = scope.launch {
-            delay(1800L)
+            delay(1600L)
             if (isActive && ReiDnsNative.loaded && ReiDnsNative.nativeIsRunning()) {
+                val freshDns = readSystemDnsServers(this@ReiDnsService)
+                ReiDnsNative.nativeUpdateSystemDns(freshDns.joinToString(","))
                 ReiDnsNative.nativeOnNetworkChanged()
             }
         }
@@ -434,7 +442,7 @@ class ReiDnsService : VpnService() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)
-            .setColor(0xFF10E5A5.toInt())
+            .setColor(0xFF704221.toInt())
             .addAction(0, "Reconnect", reconnectPi)
             .addAction(0, "Disconnect", stopPi)
             .build()

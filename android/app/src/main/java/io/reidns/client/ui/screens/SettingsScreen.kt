@@ -50,7 +50,6 @@ import androidx.compose.ui.unit.sp
 import io.reidns.client.BuildConfig
 import io.reidns.client.model.ALL_CARRIERS
 import io.reidns.client.model.AppSettings
-import io.reidns.client.model.PoolMode
 import io.reidns.client.model.SpeedPreset
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.theme.SignalColors
@@ -224,11 +223,11 @@ fun SettingsScreen(
                     value = pipeText,
                     onValueChange = {
                         pipeText = it
-                        it.toIntOrNull()?.takeIf { v -> v in 1..64 }?.let { v ->
+                        it.toIntOrNull()?.takeIf { v -> v in 1..96 }?.let { v ->
                             onUpdate { s -> s.copy(pipeline = v) }
                         }
                     },
-                    label = { Text("Pipeline (1-64)") },
+                    label = { Text("Pipeline (1-96)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     modifier = Modifier.weight(1f)
@@ -262,17 +261,6 @@ fun SettingsScreen(
             }
             ToggleRow("Auto-discover live resolvers from list", settings.autoDiscover) { v ->
                 onUpdate { s -> s.copy(autoDiscover = v) }
-            }
-            Spacer(Modifier.height(6.dp))
-            Text("Resolver Pool Strategy", fontSize = 12.sp, color = SignalColors.TextSecondary)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                PoolMode.entries.forEach { pm ->
-                    FilterChip(
-                        selected = settings.poolMode == pm,
-                        onClick = { onUpdate { s -> s.copy(poolMode = pm) } },
-                        label = { Text(pm.label, fontSize = 10.sp) }
-                    )
-                }
             }
         }
 
@@ -371,12 +359,12 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = SignalColors.Mint)
+                Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = SignalColors.Coffee)
                 Column(modifier = Modifier.weight(1f)) {
                     Text("SIGNING CERT SHA-256 (tap to copy)", color = SignalColors.TextMuted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
                     Text(
                         certSha256,
-                        color = SignalColors.Mint,
+                        color = SignalColors.Coffee,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
                         maxLines = 1,
@@ -392,7 +380,7 @@ fun SettingsScreen(
                     border = BorderStroke(1.dp, SignalColors.BorderBright),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = SignalColors.Mint)
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = SignalColors.Coffee)
                     Spacer(Modifier.width(4.dp))
                     Text("Export JSON", color = SignalColors.TextPrimary, fontSize = 11.sp)
                 }
@@ -448,8 +436,8 @@ private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
             checked = checked,
             onCheckedChange = onChange,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = SignalColors.Void,
-                checkedTrackColor = SignalColors.Mint
+                checkedThumbColor = SignalColors.TextPrimary,
+                checkedTrackColor = SignalColors.CoffeeDeep
             )
         )
     }

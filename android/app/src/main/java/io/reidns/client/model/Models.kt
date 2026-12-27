@@ -11,11 +11,6 @@ enum class SplitMode(val id: String, val label: String) {
     ONLY("only", "Only Selected")
 }
 
-enum class PoolMode(val id: String, val label: String, val desc: String) {
-    MULTI("multi", "Multi-AIMD (Fast)", "Spreads traffic across all live resolvers like Slipstream/Cotten"),
-    PINNED("pinned", "Pinned + Failover", "Stays on single fastest verified resolver; auto-switches if it drops")
-}
-
 enum class SpeedPreset(
     val id: String,
     val label: String,
@@ -25,10 +20,10 @@ enum class SpeedPreset(
     val enableFec: Boolean,
     val desc: String
 ) {
-    ECO("eco", "Eco", 12, 600, 1232, true, "Low battery & quiet"),
-    BALANCED("balanced", "Balanced", 24, 400, 1232, true, "Best daily mix"),
-    TURBO("turbo", "Turbo", 40, 250, 1232, true, "High multi-path speed"),
-    MAX("max", "Max", 64, 150, 1232, true, "Maximum pool throughput")
+    ECO("eco", "Eco", 16, 500, 1232, true, "Low battery & quiet"),
+    BALANCED("balanced", "Balanced", 32, 300, 1232, true, "Best daily mix"),
+    TURBO("turbo", "Turbo", 48, 200, 1232, true, "High multipath speed"),
+    MAX("max", "Max", 96, 120, 1232, true, "Maximum pool throughput")
 }
 
 data class ServerProfile(
@@ -50,14 +45,13 @@ data class AppSettings(
     val carrierOverride: String = "",
     val encodingOverride: String = "",
     val modeOverride: String = "",
-    val pipeline: Int = 24,
-    val idlePollMs: Int = 400,
+    val pipeline: Int = 32,
+    val idlePollMs: Int = 300,
     val enableFec: Boolean = true,
     val enableCompression: Boolean = true,
     val tcpDns: Boolean = false,
     val ednsUdpSize: Int = 1232,
     val autoReconnect: Boolean = true,
-    val poolMode: PoolMode = PoolMode.MULTI,
     val autoDiscover: Boolean = true,
     val remoteDns: String = "1.1.1.1:53",
     val tunMtu: Int = 1400,
@@ -96,10 +90,10 @@ data class Telemetry(
     val dnsErrors: Long = 0L,
     val truncatedReplies: Long = 0L,
     val serverRefused: Long = 0L,
-    val poolMode: String = "pinned",
     val verifiedResolvers: Int = 0,
     val candidateCount: Int = 0,
     val standbyResolvers: Int = 0,
+    val transport: String = "UDP",
     val lastError: String = ""
 ) {
     val isConnected: Boolean get() = state == "connected"

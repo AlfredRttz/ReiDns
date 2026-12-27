@@ -3,6 +3,9 @@ use crate::frame::SubFrame;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
+/// Rotate session keys well before `u32` sequence space could ever wrap (prevents AEAD nonce reuse).
+pub const SEQ_REKEY_THRESHOLD: u32 = 0xF000_0000;
+
 #[derive(Debug, Clone)]
 pub struct InFlight {
     pub seq: u32,
@@ -128,9 +131,13 @@ impl SendTracker {
         s
     }
 
+    pub fn needs_rekey(&self) -> bool {
+        self.next_seq >= SEQ_REKEY_THRESHOLD
+    }
+
     pub fn rto(&self) -> Duration {
         let raw = self.srtt + self.rttvar.mul_f32(3.5);
-        raw.clamp(Duration::from_millis(180), Duration::from_millis(2800))
+        raw.clamp(Duration::from_millis(160), Duration::from_millis(2600))
     }
 
     pub fn can_send(&self, peer_rwnd: u16) -> bool {
@@ -165,7 +172,7 @@ impl SendTracker {
                     self.update_rtt(sample);
                     got_sample = true;
                 }
-                self.loss_ewma *= 0.94;
+                self.loss_ewma *= 0.92;
             }
         }
     }
@@ -184,17 +191,30 @@ impl SendTracker {
         self.rttvar = Duration::from_secs_f32(new_vr.clamp(0.005, 1.0));
     }
 
+    /// Returns true if any in-flight packet is ready for fast or RTO retransmission.
+    pub fn has_retransmit_ready(&self, now: Instant) -> bool {
+        let rto = self.rto();
+        let highest_acked = self.highest_acked;
+        let min_fast_age = self.srtt.mul_f32(1.60).max(Duration::from_millis(120));
+        self.in_flight.iter().any(|(&seq, pkt)| {
+            let age = now.saturating_duration_since(pkt.sent_at);
+            let ack_gap = highest_acked >= seq.saturating_add(5) && age >= min_fast_age;
+            let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
+            let timed_out = age >= rto.mul_f32(cap_backoff);
+            ack_gap || timed_out
+        })
+    }
+
     /// Returns the oldest packet requiring retransmission (either RTO expired or confirmed SACK gap).
-    /// Avoids false fast-retransmits when pipelining bursts or experiencing mild DNS resolver jitter.
+    /// Tuned for multi-resolver striping so mild heterogeneous RTT never causes false loss spikes.
     pub fn pop_retransmit(&mut self, now: Instant) -> Option<InFlight> {
         let rto = self.rto();
         let highest_acked = self.highest_acked;
-        let min_fast_age = self.srtt.mul_f32(1.15).max(Duration::from_millis(80));
+        let min_fast_age = self.srtt.mul_f32(1.60).max(Duration::from_millis(120));
         let candidate = self.in_flight.iter().find_map(|(&seq, pkt)| {
             let age = now.saturating_duration_since(pkt.sent_at);
-            // Only fast-retransmit when packets *after* `seq` were actually ACKed by the peer
-            // (never simply because we pipelined multiple unacked packets into the same RTT).
-            let ack_gap = highest_acked >= seq.saturating_add(3) && age >= min_fast_age;
+            // Only fast-retransmit after 5+ newer packets were actually ACKed and age exceeds 1.6x SRTT.
+            let ack_gap = highest_acked >= seq.saturating_add(5) && age >= min_fast_age;
             let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
             let timed_out = age >= rto.mul_f32(cap_backoff);
             if ack_gap || timed_out {
@@ -475,18 +495,19 @@ mod tests {
     fn send_tracker_fast_retransmit_and_fec() {
         let mut s = SendTracker::new_with_rtt(true, 32, Duration::from_millis(50));
         let t0 = Instant::now();
-        for i in 1..=5 {
+        for i in 1..=6 {
             let seq = s.alloc_seq();
             assert_eq!(seq, i);
             s.record_sent(seq, vec![i as u8; 16], t0);
         }
-        // Pipelining 5 unacked packets before any reply must NOT trigger spurious fast-retransmit.
+        // Pipelining 6 unacked packets before any reply must NOT trigger spurious fast-retransmit.
         assert!(s.pop_retransmit(t0 + Duration::from_millis(40)).is_none());
 
-        // ack_seq = 5, received 5,4,3,2 (bits 0,1,2,3), missed 1 (bit 4 = 0).
-        s.on_ack(5, 0b01111, t0 + Duration::from_millis(50));
+        // ack_seq = 6, received 6,5,4,3,2 (bits 0..=4), missed 1 (bit 5 = 0).
+        s.on_ack(6, 0b011111, t0 + Duration::from_millis(50));
         assert!(s.in_flight.contains_key(&1));
-        let rt = s.pop_retransmit(t0 + Duration::from_millis(120)).unwrap();
+        assert!(s.has_retransmit_ready(t0 + Duration::from_millis(130)));
+        let rt = s.pop_retransmit(t0 + Duration::from_millis(130)).unwrap();
         assert_eq!(rt.seq, 1);
         assert!(s.loss_ewma >= 0.05);
         let new_seq = s.alloc_seq();

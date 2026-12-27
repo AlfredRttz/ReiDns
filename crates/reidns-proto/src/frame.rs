@@ -455,6 +455,34 @@ pub fn lz4_compressed_len(input: &[u8]) -> usize {
     lz4_flex::compress_prepend_size(input).len()
 }
 
+/// Binary-searches the largest prefix length of `probe` (between `min_take` and `probe.len()`)
+/// whose LZ4 size-prepended output fits inside `max_compressed_len`.
+pub fn lz4_max_pack_len(probe: &[u8], min_take: usize, max_compressed_len: usize) -> usize {
+    if probe.len() <= min_take {
+        return probe.len();
+    }
+    if lz4_compressed_len(probe) <= max_compressed_len {
+        return probe.len();
+    }
+    let mut lo = min_take;
+    let mut hi = probe.len();
+    let mut best = min_take;
+    // Fast bounded binary search (<= 6 iterations) finds the tightest packing for web/JSON/TLS headers.
+    for _ in 0..6 {
+        if lo + 16 >= hi {
+            break;
+        }
+        let mid = (lo + hi) / 2;
+        if lz4_compressed_len(&probe[..mid]) <= max_compressed_len {
+            best = mid;
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    best
+}
+
 #[derive(Debug, Clone)]
 pub struct DataPlaintext {
     /// Highest packet sequence number actually received from the peer.
@@ -577,5 +605,8 @@ mod tests {
         assert_eq!(dec.ack_seq, 10);
         assert_eq!(dec.sack_bits, 0b101);
         assert_eq!(decode_subframes(&dec.body).unwrap(), frames);
+        let big = vec![b'Z'; 4096];
+        let packed = lz4_max_pack_len(&big, 512, 1000);
+        assert_eq!(packed, 4096);
     }
 }

@@ -139,16 +139,16 @@ fun LogsScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(Icons.Rounded.HealthAndSafety, contentDescription = null, tint = SignalColors.Mint, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.HealthAndSafety, contentDescription = null, tint = SignalColors.Coffee, modifier = Modifier.size(18.dp))
                     if (selfTest != null) {
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             SignalBadge(
                                 text = if (selfTest.dnsOk) "DNS ${selfTest.dnsRttMs}ms" else "DNS FAIL",
-                                accent = if (selfTest.dnsOk) SignalColors.Mint else SignalColors.Coral
+                                accent = if (selfTest.dnsOk) SignalColors.Coffee else SignalColors.Coral
                             )
                             SignalBadge(
                                 text = if (selfTest.httpOk) "HTTP ${selfTest.httpStatus}" else "HTTP FAIL",
-                                accent = if (selfTest.httpOk) SignalColors.Mint else SignalColors.Coral
+                                accent = if (selfTest.httpOk) SignalColors.Coffee else SignalColors.Coral
                             )
                         }
                     } else {
@@ -159,12 +159,12 @@ fun LogsScreen(
                     onClick = onRunHealthCheck,
                     enabled = connected && !testingHealth,
                     shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, if (connected) SignalColors.Mint.copy(alpha = 0.5f) else SignalColors.Border)
+                    border = BorderStroke(1.dp, if (connected) SignalColors.Coffee.copy(alpha = 0.55f) else SignalColors.Border)
                 ) {
                     if (testingHealth) {
-                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp, color = SignalColors.Mint)
+                        CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp, color = SignalColors.Coffee)
                     } else {
-                        Text("Test", fontSize = 11.sp, color = if (connected) SignalColors.Mint else SignalColors.TextMuted)
+                        Text("Test", fontSize = 11.sp, color = if (connected) SignalColors.Coffee else SignalColors.TextMuted)
                     }
                 }
             }
@@ -218,7 +218,7 @@ fun LogsScreen(
                             "ERROR" -> SignalColors.Coral
                             "WARN" -> SignalColors.Amber
                             "DEBUG" -> SignalColors.TextMuted
-                            else -> SignalColors.Mint
+                            else -> SignalColors.Coffee
                         }
                         Text(
                             text = "${fmt.format(Date(item.tsMs))} [${item.level}/${item.tag}] ${item.msg}",

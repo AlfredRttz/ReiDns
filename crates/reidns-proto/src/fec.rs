@@ -153,7 +153,7 @@ pub fn reconstruct_data(
 
 /// Chooses adaptive `(data_shards, parity_shards)` from measured loss rate EWMA (0.0..=1.0).
 pub fn adaptive_fec_params(loss_rate: f32, fec_enabled: bool) -> (u8, u8) {
-    if !fec_enabled || loss_rate < 0.02 {
+    if !fec_enabled || loss_rate < 0.03 {
         (0, 0)
     } else if loss_rate < 0.10 {
         (8, 1)

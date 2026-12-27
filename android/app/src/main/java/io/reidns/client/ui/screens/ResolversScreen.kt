@@ -66,11 +66,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.reidns.client.model.ALL_CARRIERS
 import io.reidns.client.model.AppSettings
-import io.reidns.client.model.PoolMode
 import io.reidns.client.model.ProbeProgress
 import io.reidns.client.model.ProbeResult
 import io.reidns.client.ui.components.BentoCard
-import io.reidns.client.ui.components.SegmentedModeSwitch
 import io.reidns.client.ui.components.SignalBadge
 import io.reidns.client.ui.theme.SignalColors
 
@@ -97,7 +95,6 @@ fun ResolversScreen(
     onAddCandidates: (String, String?) -> Int,
     onRemoveCandidate: (String) -> Unit,
     onResetCandidates: () -> Unit,
-    onPoolModeChange: (PoolMode) -> Unit,
     onAutoDiscoverChange: (Boolean) -> Unit,
     onClearResults: () -> Unit,
     onStartProbe: () -> Unit,
@@ -178,8 +175,8 @@ fun ResolversScreen(
                 onClick = { if (probing) onCancelProbe() else onStartProbe() },
                 shape = RoundedCornerShape(10.dp),
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = if (probing) SignalColors.Coral else SignalColors.Mint,
-                    contentColor = SignalColors.Void
+                    containerColor = if (probing) SignalColors.Coral else SignalColors.CoffeeDeep,
+                    contentColor = SignalColors.TextPrimary
                 )
             ) {
                 Icon(
@@ -204,11 +201,11 @@ fun ResolversScreen(
             OutlinedButton(
                 onClick = { filePicker.launch(arrayOf("text/*", "*/*")) },
                 shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, SignalColors.Mint.copy(alpha = 0.55f))
+                border = BorderStroke(1.dp, SignalColors.Coffee.copy(alpha = 0.55f))
             ) {
-                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Mint)
+                Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Coffee)
                 Spacer(Modifier.width(5.dp))
-                Text("Import File", color = SignalColors.Mint, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text("Import File", color = SignalColors.Coffee, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
             }
             OutlinedButton(
                 onClick = { showAddDialog = true },
@@ -232,15 +229,8 @@ fun ResolversScreen(
 
         Spacer(Modifier.height(8.dp))
 
-        // Pool Mode & Auto-Discover Card
+        // Auto-Discover Card (unified sticky-primary + adaptive multipath engine)
         BentoCard(modifier = Modifier.fillMaxWidth()) {
-            SegmentedModeSwitch(
-                options = listOf(PoolMode.MULTI.id to "MULTI-AIMD (FAST)", PoolMode.PINNED.id to "PINNED + FAILOVER"),
-                selectedId = settings.poolMode.id,
-                onSelect = { id -> onPoolModeChange(if (id == PoolMode.PINNED.id) PoolMode.PINNED else PoolMode.MULTI) },
-                modifier = Modifier.fillMaxWidth()
-            )
-            Spacer(Modifier.height(6.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -249,7 +239,7 @@ fun ResolversScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text("Auto-use & expand pool on Connect", fontSize = 12.sp, color = SignalColors.TextPrimary)
                     Text(
-                        "Connects fast on #1 live IP, then hot-adds the rest from your file automatically",
+                        "Locks onto the fastest stable resolver, then scales across backups automatically",
                         fontSize = 10.sp,
                         color = SignalColors.TextMuted
                     )
@@ -258,8 +248,8 @@ fun ResolversScreen(
                     checked = settings.autoDiscover,
                     onCheckedChange = onAutoDiscoverChange,
                     colors = SwitchDefaults.colors(
-                        checkedThumbColor = SignalColors.Void,
-                        checkedTrackColor = SignalColors.Mint
+                        checkedThumbColor = SignalColors.TextPrimary,
+                        checkedTrackColor = SignalColors.CoffeeDeep
                     )
                 )
             }
@@ -283,7 +273,7 @@ fun ResolversScreen(
             LinearProgressIndicator(
                 progress = { frac },
                 modifier = Modifier.fillMaxWidth(),
-                color = SignalColors.Mint,
+                color = SignalColors.Coffee,
                 trackColor = SignalColors.Elevated
             )
             Spacer(Modifier.height(4.dp))
@@ -316,7 +306,7 @@ fun ResolversScreen(
                             Toast.makeText(ctx, "Using $n live resolver(s) & connecting", Toast.LENGTH_SHORT).show()
                         },
                         shape = RoundedCornerShape(10.dp),
-                        colors = ButtonDefaults.buttonColors(containerColor = SignalColors.Mint, contentColor = SignalColors.Void)
+                        colors = ButtonDefaults.buttonColors(containerColor = SignalColors.CoffeeDeep, contentColor = SignalColors.TextPrimary)
                     ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(3.dp))
@@ -377,7 +367,7 @@ fun ResolversScreen(
                 item {
                     Text(
                         "ACTIVE (${activeResolvers.size}): ${activeResolvers.take(5).joinToString(", ")}${if (activeResolvers.size > 5) "…" else ""}",
-                        color = SignalColors.Mint,
+                        color = SignalColors.Coffee,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace
                     )
@@ -388,7 +378,7 @@ fun ResolversScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onToggleActiveResolver(ip) },
-                        borderColor = if (active) SignalColors.Mint.copy(alpha = 0.55f) else SignalColors.Border
+                        borderColor = if (active) SignalColors.Coffee.copy(alpha = 0.55f) else SignalColors.Border
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -397,7 +387,7 @@ fun ResolversScreen(
                         ) {
                             Text(ip, fontFamily = FontFamily.Monospace, fontSize = 13.sp, color = SignalColors.TextPrimary)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                if (active) SignalBadge("ACTIVE", SignalColors.Mint)
+                                if (active) SignalBadge("ACTIVE", SignalColors.Coffee)
                                 if (candidateResolvers.size > 1) {
                                     IconButton(
                                         onClick = { onRemoveCandidate(ip) },
@@ -429,7 +419,7 @@ fun ResolversScreen(
                     val expanded = expandedResolver == r.resolver
                     val rttColor = when {
                         !r.reachable -> SignalColors.Coral
-                        r.verified && r.bestRttMs < 200 -> SignalColors.Mint
+                        r.verified && r.bestRttMs < 200 -> SignalColors.Coffee
                         r.verified -> SignalColors.Amber
                         else -> SignalColors.Amber
                     }
@@ -438,8 +428,8 @@ fun ResolversScreen(
                             .fillMaxWidth()
                             .clickable { expandedResolver = if (expanded) null else r.resolver },
                         borderColor = when {
-                            active -> SignalColors.Mint.copy(alpha = 0.7f)
-                            r.verified -> SignalColors.Mint.copy(alpha = 0.35f)
+                            active -> SignalColors.Coffee.copy(alpha = 0.7f)
+                            r.verified -> SignalColors.Coffee.copy(alpha = 0.35f)
                             else -> SignalColors.Border
                         }
                     ) {
@@ -454,7 +444,7 @@ fun ResolversScreen(
                                 modifier = Modifier.weight(1f)
                             ) {
                                 if (r.verified) {
-                                    Icon(Icons.Rounded.VerifiedUser, contentDescription = "Handshake verified", tint = SignalColors.Mint, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.VerifiedUser, contentDescription = "Handshake verified", tint = SignalColors.Coffee, modifier = Modifier.size(16.dp))
                                 }
                                 Text(
                                     text = r.resolver,
@@ -464,7 +454,7 @@ fun ResolversScreen(
                                     color = SignalColors.TextPrimary
                                 )
                                 if (active) {
-                                    Icon(Icons.Rounded.CheckCircle, contentDescription = "In pool", tint = SignalColors.Mint, modifier = Modifier.size(15.dp))
+                                    Icon(Icons.Rounded.CheckCircle, contentDescription = "In pool", tint = SignalColors.Coffee, modifier = Modifier.size(15.dp))
                                 }
                             }
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -493,12 +483,12 @@ fun ResolversScreen(
                             ) {
                                 SignalBadge(
                                     if (r.verified) "VERIFIED" else "PROBE ONLY",
-                                    if (r.verified) SignalColors.Mint else SignalColors.Amber
+                                    if (r.verified) SignalColors.Coffee else SignalColors.Amber
                                 )
                                 r.workingCarriers.forEach { c ->
                                     SignalBadge(
                                         c.uppercase(),
-                                        if (c == r.bestCarrier) SignalColors.Mint else SignalColors.Ice
+                                        if (c == r.bestCarrier) SignalColors.Coffee else SignalColors.Ice
                                     )
                                 }
                                 SignalBadge("${r.maxUdpPayload}B", SignalColors.TextMuted)
@@ -529,7 +519,7 @@ fun ResolversScreen(
                                         },
                                         fontFamily = FontFamily.Monospace,
                                         fontSize = 11.sp,
-                                        color = if (d.ok && d.serverTagOk) SignalColors.Mint else SignalColors.Coral
+                                        color = if (d.ok && d.serverTagOk) SignalColors.Coffee else SignalColors.Coral
                                     )
                                 }
                             }
@@ -553,9 +543,9 @@ fun ResolversScreen(
                                             Toast.makeText(ctx, "Using ${r.resolver}", Toast.LENGTH_SHORT).show()
                                         },
                                         shape = RoundedCornerShape(8.dp),
-                                        border = BorderStroke(1.dp, SignalColors.Mint.copy(alpha = 0.55f))
+                                        border = BorderStroke(1.dp, SignalColors.Coffee.copy(alpha = 0.55f))
                                     ) {
-                                        Text("Use Only + Apply", color = SignalColors.Mint, fontSize = 11.sp)
+                                        Text("Use Only + Apply", color = SignalColors.Coffee, fontSize = 11.sp)
                                     }
                                 }
                             }

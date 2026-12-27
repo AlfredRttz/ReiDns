@@ -145,7 +145,7 @@ impl ServerState {
                         return Some(build_error_response(&query, RCODE_FORMERR));
                     }
                 };
-                // Idempotent retry if HELLO_ACK was dropped in transit.
+                // Idempotent retry if HELLO_ACK was dropped; refuse collisions so live sessions cannot be hijacked.
                 if let Some(existing) = self.sessions.read().await.get(&hello.session_id).cloned() {
                     if let Some(ack) = existing.match_hello_retry(&payload).await {
                         let wire = ack.encode();
@@ -158,18 +158,22 @@ impl ServerState {
                         )
                         .ok();
                     }
+                    return Some(build_error_response(&query, RCODE_REFUSED));
                 }
                 let sess_count = self.sessions.read().await.len();
                 if sess_count >= self.cfg.max_sessions {
                     return Some(build_error_response(&query, RCODE_REFUSED));
                 }
-                let sess = Session::new(
+                let Some(sess) = Session::new(
                     &hello,
                     &payload,
                     &self.identity,
                     Arc::clone(&self.cfg),
                     Arc::clone(&self.stats),
-                );
+                ) else {
+                    self.stats.dropped_bad.fetch_add(1, Ordering::Relaxed);
+                    return Some(build_error_response(&query, RCODE_FORMERR));
+                };
                 let ack = sess.hello_ack().await;
                 self.sessions.write().await.insert(hello.session_id, sess);
                 let wire = ack.encode();
@@ -193,7 +197,7 @@ impl ServerState {
                     return None;
                 }
                 let hold = if had_work {
-                    Duration::from_millis(3)
+                    Duration::from_millis(1)
                 } else {
                     Duration::from_millis(self.cfg.poll_hold_ms)
                 };
