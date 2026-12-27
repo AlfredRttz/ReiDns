@@ -162,66 +162,90 @@ fun DualSparkline(
     txSamples: List<Long>,
     modifier: Modifier = Modifier
 ) {
-    val peak = max(1L, max(rxSamples.maxOrNull() ?: 0L, txSamples.maxOrNull() ?: 0L)).toFloat()
-    Canvas(
-        modifier = modifier
-            .fillMaxWidth()
-            .height(64.dp)
-    ) {
-        val w = size.width
-        val h = size.height
-        val pad = 4f
+    val peakLong = max(1L, max(rxSamples.maxOrNull() ?: 0L, txSamples.maxOrNull() ?: 0L))
+    val peak = peakLong.toFloat()
+    val peakLabel = if (peakLong <= 1L) "" else {
+        if (peakLong < 1024L) "${peakLong} B/s"
+        else if (peakLong < 1024L * 1024L) String.format("%.0f KB/s", peakLong / 1024.0)
+        else String.format("%.1f MB/s", peakLong / (1024.0 * 1024.0))
+    }
+    Box(modifier = modifier.fillMaxWidth()) {
+        Canvas(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(68.dp)
+        ) {
+            val w = size.width
+            val h = size.height
+            val pad = 4f
 
-        // Subtle baseline grid lines
-        drawLine(
-            color = SignalColors.Border,
-            start = Offset(0f, h - pad),
-            end = Offset(w, h - pad),
-            strokeWidth = 1f
-        )
-        drawLine(
-            color = SignalColors.Border.copy(alpha = 0.5f),
-            start = Offset(0f, h / 2f),
-            end = Offset(w, h / 2f),
-            strokeWidth = 1f
-        )
+            drawLine(
+                color = SignalColors.Border,
+                start = Offset(0f, h - pad),
+                end = Offset(w, h - pad),
+                strokeWidth = 1f
+            )
+            drawLine(
+                color = SignalColors.Border.copy(alpha = 0.5f),
+                start = Offset(0f, h / 2f),
+                end = Offset(w, h / 2f),
+                strokeWidth = 1f
+            )
+            drawLine(
+                color = SignalColors.Border.copy(alpha = 0.35f),
+                start = Offset(0f, pad),
+                end = Offset(w, pad),
+                strokeWidth = 1f
+            )
 
-        fun drawSeries(data: List<Long>, color: Color, fill: Boolean) {
-            if (data.size < 2) return
-            val step = w / (data.size - 1).coerceAtLeast(1)
-            val path = Path()
-            val fillPath = Path()
-            data.forEachIndexed { idx, v ->
-                val x = idx * step
-                val y = (h - pad) - ((v / peak) * (h - pad * 2))
-                if (idx == 0) {
-                    path.moveTo(x, y)
-                    fillPath.moveTo(x, h - pad)
-                    fillPath.lineTo(x, y)
-                } else {
-                    path.lineTo(x, y)
-                    fillPath.lineTo(x, y)
+            fun drawSeries(data: List<Long>, color: Color, fill: Boolean) {
+                if (data.size < 2) return
+                val step = w / (data.size - 1).coerceAtLeast(1)
+                val path = Path()
+                val fillPath = Path()
+                data.forEachIndexed { idx, v ->
+                    val x = idx * step
+                    val y = (h - pad) - ((v / peak) * (h - pad * 2))
+                    if (idx == 0) {
+                        path.moveTo(x, y)
+                        fillPath.moveTo(x, h - pad)
+                        fillPath.lineTo(x, y)
+                    } else {
+                        path.lineTo(x, y)
+                        fillPath.lineTo(x, y)
+                    }
                 }
-            }
-            if (fill) {
-                fillPath.lineTo(w, h - pad)
-                fillPath.close()
-                drawPath(
-                    path = fillPath,
-                    brush = Brush.verticalGradient(
-                        colors = listOf(color.copy(alpha = 0.25f), Color.Transparent)
+                if (fill) {
+                    fillPath.lineTo(w, h - pad)
+                    fillPath.close()
+                    drawPath(
+                        path = fillPath,
+                        brush = Brush.verticalGradient(
+                            colors = listOf(color.copy(alpha = 0.28f), Color.Transparent)
+                        )
                     )
+                }
+                drawPath(
+                    path = path,
+                    color = color,
+                    style = Stroke(width = 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
                 )
             }
-            drawPath(
-                path = path,
-                color = color,
-                style = Stroke(width = 3f, cap = StrokeCap.Round, join = StrokeJoin.Round)
+
+            drawSeries(rxSamples, SignalColors.Mint, fill = true)
+            drawSeries(txSamples, SignalColors.Amber, fill = false)
+        }
+        if (peakLabel.isNotEmpty()) {
+            Text(
+                text = "peak $peakLabel",
+                color = SignalColors.TextMuted,
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 2.dp, end = 2.dp)
             )
         }
-
-        drawSeries(rxSamples, SignalColors.Mint, fill = true)
-        drawSeries(txSamples, SignalColors.Amber, fill = false)
     }
 }
 

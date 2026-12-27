@@ -3,9 +3,9 @@ use crate::tunnel::TunnelClient;
 use reidns_proto::frame::TargetAddr;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::socket::tcp;
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address, Ipv6Address};
-use smoltcp::socket::tcp;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,8 +15,9 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
 
 const MAX_TUN_FLOWS: usize = 256;
-const TCP_BUF_SIZE: usize = 64 * 1024;
-const DNS_CACHE_CAP: usize = 256;
+const TCP_BUF_SIZE: usize = 128 * 1024;
+const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
+const DNS_CACHE_CAP: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
@@ -32,6 +33,7 @@ enum FlowDown {
     Rst,
 }
 
+#[derive(Clone)]
 enum FlowUp {
     Data(Vec<u8>),
     Fin,
@@ -41,11 +43,71 @@ enum FlowUp {
 struct FlowEntry {
     handle: SocketHandle,
     up_tx: mpsc::Sender<FlowUp>,
+    /// Strict FIFO overflow queue preventing silent byte drops when `up_tx` is temporarily full.
+    up_pending: VecDeque<FlowUp>,
+    up_pending_bytes: usize,
     down_rx: mpsc::Receiver<FlowDown>,
     up_fin_sent: bool,
     down_fin_seen: bool,
     down_pending: VecDeque<u8>,
     created_at: Instant,
+}
+
+impl FlowEntry {
+    fn flush_up(&mut self, sock: &mut tcp::Socket, logs: &LogBuffer) {
+        while let Some(front) = self.up_pending.front() {
+            match self.up_tx.try_send(front.clone()) {
+                Ok(()) => {
+                    if let Some(FlowUp::Data(v)) = self.up_pending.pop_front() {
+                        self.up_pending_bytes = self.up_pending_bytes.saturating_sub(v.len());
+                    }
+                }
+                Err(mpsc::error::TrySendError::Full(_)) => break,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    self.up_pending.clear();
+                    self.up_pending_bytes = 0;
+                    sock.abort();
+                    break;
+                }
+            }
+        }
+        if self.up_pending_bytes > MAX_PENDING_BYTES {
+            logs.warn("tun", "flow upstream buffer exceeded 2MiB; aborting flow");
+            self.up_pending.clear();
+            self.up_pending_bytes = 0;
+            sock.abort();
+        }
+    }
+
+    fn enqueue_up(&mut self, item: FlowUp, sock: &mut tcp::Socket, logs: &LogBuffer) {
+        self.flush_up(sock, logs);
+        if self.up_pending.is_empty() {
+            match self.up_tx.try_send(item) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Closed(_)) => {
+                    sock.abort();
+                    return;
+                }
+                Err(mpsc::error::TrySendError::Full(unsent)) => {
+                    if let FlowUp::Data(ref v) = unsent {
+                        self.up_pending_bytes += v.len();
+                    }
+                    self.up_pending.push_back(unsent);
+                    return;
+                }
+            }
+        }
+        if let FlowUp::Data(ref v) = item {
+            self.up_pending_bytes += v.len();
+        }
+        self.up_pending.push_back(item);
+        if self.up_pending_bytes > MAX_PENDING_BYTES {
+            logs.warn("tun", "flow upstream buffer exceeded 2MiB; aborting flow");
+            self.up_pending.clear();
+            self.up_pending_bytes = 0;
+            sock.abort();
+        }
+    }
 }
 
 struct QueueRxToken(Vec<u8>);
@@ -314,7 +376,7 @@ fn build_udp_reply(
     }
 }
 
-/// Builds an ICMP/ICMPv6 Port Unreachable packet so QUIC (UDP/443) falls back to TCP HTTPS immediately.
+/// Builds an ICMP/ICMPv6 Port Unreachable packet so QUIC (UDP/443, UDP/80) falls back to TCP immediately.
 fn build_icmp_port_unreachable(orig: &[u8]) -> Option<Vec<u8>> {
     if orig.is_empty() {
         return None;
@@ -332,14 +394,14 @@ fn build_icmp_port_unreachable(orig: &[u8]) -> Option<Vec<u8>> {
         pkt[0] = 0x45;
         pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
         pkt[8] = 64;
-        pkt[9] = 1; // ICMP
-        pkt[12..16].copy_from_slice(&orig[16..20]); // src = orig dst
-        pkt[16..20].copy_from_slice(&orig[12..16]); // dst = orig src
+        pkt[9] = 1;
+        pkt[12..16].copy_from_slice(&orig[16..20]);
+        pkt[16..20].copy_from_slice(&orig[12..16]);
         let ip_ck = internet_checksum(&pkt[..20]);
         pkt[10..12].copy_from_slice(&ip_ck.to_be_bytes());
 
-        pkt[20] = 3; // Destination Unreachable
-        pkt[21] = 3; // Port Unreachable
+        pkt[20] = 3;
+        pkt[21] = 3;
         pkt[28..].copy_from_slice(quoted);
         let icmp_ck = internet_checksum(&pkt[20..]);
         pkt[22..24].copy_from_slice(&icmp_ck.to_be_bytes());
@@ -352,13 +414,13 @@ fn build_icmp_port_unreachable(orig: &[u8]) -> Option<Vec<u8>> {
         let mut pkt = vec![0u8; total];
         pkt[0] = 0x60;
         pkt[4..6].copy_from_slice(&(icmp_len as u16).to_be_bytes());
-        pkt[6] = 58; // ICMPv6
+        pkt[6] = 58;
         pkt[7] = 64;
         pkt[8..24].copy_from_slice(&orig[24..40]);
         pkt[24..40].copy_from_slice(&orig[8..24]);
 
-        pkt[40] = 1; // Destination Unreachable
-        pkt[41] = 4; // Port Unreachable
+        pkt[40] = 1;
+        pkt[41] = 4;
         pkt[48..].copy_from_slice(quoted);
         let mut pseudo = Vec::with_capacity(40 + icmp_len);
         pseudo.extend_from_slice(&pkt[8..24]);
@@ -409,6 +471,75 @@ fn dns_cache_key(query: &[u8]) -> Option<String> {
     Some(format!("{out}|{qtype}|{qclass}"))
 }
 
+fn fallback_dns_for(primary: SocketAddr) -> SocketAddr {
+    if primary.ip() == IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)) {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53)
+    } else {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53)
+    }
+}
+
+async fn query_dns_tcp_once(
+    tunnel: &TunnelClient,
+    server: SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let addr = match server.ip() {
+        IpAddr::V4(v4) => TargetAddr::Ipv4(v4),
+        IpAddr::V6(v6) => TargetAddr::Ipv6(v6),
+    };
+    let mut stream = tunnel.open_stream(addr, server.port()).await?;
+    let mut framed = Vec::with_capacity(2 + query.len());
+    framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    framed.extend_from_slice(query);
+    if let Err(e) = stream.write_all(&framed).await {
+        stream.reset();
+        return Err(e);
+    }
+    let mut len_buf = [0u8; 2];
+    let res = tokio::time::timeout(timeout, async {
+        let mut got = 0;
+        while got < 2 {
+            let n = stream.read_some(&mut len_buf[got..]).await;
+            if n == 0 {
+                return Err("EOF reading DNS length".to_string());
+            }
+            got += n;
+        }
+        let rlen = u16::from_be_bytes(len_buf) as usize;
+        if rlen < 12 || rlen > 4096 {
+            return Err(format!("invalid DNS len {rlen}"));
+        }
+        let mut resp = vec![0u8; rlen];
+        let mut rgot = 0;
+        while rgot < rlen {
+            let n = stream.read_some(&mut resp[rgot..]).await;
+            if n == 0 {
+                return Err("EOF reading DNS payload".to_string());
+            }
+            rgot += n;
+        }
+        Ok(resp)
+    })
+    .await;
+    match res {
+        Ok(Ok(resp)) => {
+            stream.shutdown_write().await;
+            Ok(resp)
+        }
+        Ok(Err(e)) => {
+            stream.reset();
+            Err(e)
+        }
+        Err(_) => {
+            stream.reset();
+            Err("timeout".into())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_dns_over_tunnel(
     rt: &TokioHandle,
     tunnel: TunnelClient,
@@ -420,6 +551,9 @@ fn spawn_dns_over_tunnel(
     dst_port: u16,
     cache: Arc<std::sync::Mutex<HashMap<String, (Instant, Vec<u8>)>>>,
     reply_tx: mpsc::Sender<Vec<u8>>,
+    logs: Arc<LogBuffer>,
+    first_dns_ok: Arc<AtomicBool>,
+    last_dns_warn_ms: Arc<std::sync::atomic::AtomicU64>,
 ) {
     if query.len() < 12 {
         return;
@@ -444,70 +578,60 @@ fn spawn_dns_over_tunnel(
     }
 
     rt.spawn(async move {
-        let addr = match remote_dns.ip() {
-            IpAddr::V4(v4) => TargetAddr::Ipv4(v4),
-            IpAddr::V6(v6) => TargetAddr::Ipv6(v6),
-        };
-        let Ok(mut stream) = tunnel.open_stream(addr, remote_dns.port()).await else {
-            return;
-        };
-        let mut framed = Vec::with_capacity(2 + query.len());
-        framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
-        framed.extend_from_slice(&query);
-        if stream.write_all(&framed).await.is_err() {
-            stream.reset();
-            return;
-        }
-        let mut len_buf = [0u8; 2];
-        let Ok(res) = tokio::time::timeout(Duration::from_secs(8), async {
-            let mut got = 0;
-            while got < 2 {
-                let n = stream.read_some(&mut len_buf[got..]).await;
-                if n == 0 {
-                    return None;
+        let primary_res =
+            query_dns_tcp_once(&tunnel, remote_dns, &query, Duration::from_secs(5)).await;
+        let resp = match primary_res {
+            Ok(r) => r,
+            Err(e1) => {
+                tunnel.stats.dns_errors.fetch_add(1, Ordering::Relaxed);
+                let fb = fallback_dns_for(remote_dns);
+                match query_dns_tcp_once(&tunnel, fb, &query, Duration::from_secs(5)).await {
+                    Ok(r) => r,
+                    Err(e2) => {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        let prev = last_dns_warn_ms.load(Ordering::Relaxed);
+                        if now_ms.saturating_sub(prev) >= 5000 {
+                            last_dns_warn_ms.store(now_ms, Ordering::Relaxed);
+                            logs.warn(
+                                "dns",
+                                format!("TUN DNS failed (primary {remote_dns}: {e1}, fallback {fb}: {e2})"),
+                            );
+                        }
+                        return;
+                    }
                 }
-                got += n;
             }
-            let rlen = u16::from_be_bytes(len_buf) as usize;
-            if rlen < 12 || rlen > 4096 {
-                return None;
-            }
-            let mut resp = vec![0u8; rlen];
-            let mut rgot = 0;
-            while rgot < rlen {
-                let n = stream.read_some(&mut resp[rgot..]).await;
-                if n == 0 {
-                    return None;
-                }
-                rgot += n;
-            }
-            Some(resp)
-        })
-        .await
-        else {
-            stream.reset();
-            return;
         };
-        stream.shutdown_write().await;
 
-        let Some(resp) = res else {
-            return;
-        };
-        // Cache NOERROR non-truncated replies for 60s.
+        if !first_dns_ok.swap(true, Ordering::Relaxed) {
+            logs.info("dns", format!("first TUN DNS reply received via {remote_dns}"));
+        }
+
+        // Cache NOERROR non-truncated answers (120s) and NXDOMAIN briefly (15s).
         if let Some(key) = key_opt {
             if resp.len() >= 12 {
                 let flags = u16::from_be_bytes([resp[2], resp[3]]);
                 let rcode = flags & 0x0F;
                 let tc = flags & 0x0200 != 0;
                 let ancount = u16::from_be_bytes([resp[6], resp[7]]);
-                if rcode == 0 && !tc && ancount > 0 {
+                let ttl_secs = if rcode == 0 && !tc && ancount > 0 {
+                    Some(120u64)
+                } else if rcode == 3 && !tc {
+                    Some(15u64)
+                } else {
+                    None
+                };
+                if let Some(ttl) = ttl_secs {
                     if let Ok(mut g) = cache.lock() {
                         if g.len() >= DNS_CACHE_CAP {
                             if let Some(old) = g.keys().next().cloned() {
                                 g.remove(&old);
                             }
                         }
-                        g.insert(key, (Instant::now() + Duration::from_secs(60), resp.clone()));
+                        g.insert(key, (Instant::now() + Duration::from_secs(ttl), resp.clone()));
                     }
                 }
             }
@@ -525,6 +649,8 @@ fn spawn_tcp_bridge(
     dst_port: u16,
     mut up_rx: mpsc::Receiver<FlowUp>,
     down_tx: mpsc::Sender<FlowDown>,
+    logs: Arc<LogBuffer>,
+    first_tcp_ok: Arc<AtomicBool>,
 ) {
     rt.spawn(async move {
         let addr = match dst_ip {
@@ -560,6 +686,9 @@ fn spawn_tcp_bridge(
                 maybe_down = remote.read_chunk(), if down_open => {
                     match maybe_down {
                         Some(chunk) => {
+                            if !first_tcp_ok.swap(true, Ordering::Relaxed) {
+                                logs.info("tun", format!("first TUN TCP data received ({dst_ip}:{dst_port})"));
+                            }
                             if down_tx.send(FlowDown::Data(chunk)).await.is_err() {
                                 remote.reset();
                                 break;
@@ -610,7 +739,6 @@ pub fn spawn_tun_loop(
     if tun_fd < 0 {
         return Err("invalid tun_fd".into());
     }
-    // Ensure non-blocking mode on TUN fd.
     unsafe {
         let flags = libc::fcntl(tun_fd, libc::F_GETFL);
         if flags >= 0 {
@@ -633,14 +761,7 @@ pub fn spawn_tun_loop(
 }
 
 fn make_iface(dev: &mut QueueDevice, ipv4: Ipv4Addr, ipv6: Option<Ipv6Addr>) -> Interface {
-    let mut iface = Interface::new(
-        Config::new(HardwareAddress::Ip),
-        dev,
-        SmolInstant::now(),
-    );
-    // In smoltcp, `any_ip` accepts packets routed to a gateway IP owned by this interface.
-    // The Android TUN device holds `10.77.0.2/30` (and optional `fd77::2/126`), so our
-    // userspace peer interface owns the gateway address `10.77.0.1` (and `fd77::1`).
+    let mut iface = Interface::new(Config::new(HardwareAddress::Ip), dev, SmolInstant::now());
     let peer_v4 = if ipv4.octets()[3] == 1 {
         Ipv4Addr::new(ipv4.octets()[0], ipv4.octets()[1], ipv4.octets()[2], 2)
     } else {
@@ -685,10 +806,13 @@ fn run_tun_thread(
     let mut sockets = SocketSet::new(vec![]);
     let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
     let dns_cache = Arc::new(std::sync::Mutex::new(HashMap::new()));
-    let (dns_tx, mut dns_rx) = mpsc::channel::<Vec<u8>>(128);
+    let (dns_tx, mut dns_rx) = mpsc::channel::<Vec<u8>>(256);
     let mut pending_writes: VecDeque<Vec<u8>> = VecDeque::new();
     let mut raw_buf = vec![0u8; 4096];
-    let mut tmp_tcp = vec![0u8; 8192];
+    let mut tmp_tcp = vec![0u8; 16384];
+    let first_dns_ok = Arc::new(AtomicBool::new(false));
+    let first_tcp_ok = Arc::new(AtomicBool::new(false));
+    let last_dns_warn_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     logs.info(
         "tun",
@@ -710,9 +834,9 @@ fn run_tun_thread(
             revents: 0,
         };
         let wait_ms = if flows.is_empty() && pending_writes.is_empty() {
-            30
+            25
         } else {
-            4
+            2
         };
         let pr = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
         if pr < 0 {
@@ -728,8 +852,8 @@ fn run_tun_thread(
             break;
         }
 
-        // Read available packets from TUN.
-        for _ in 0..64 {
+        // Batch-read available packets from TUN.
+        for _ in 0..256 {
             let n = unsafe {
                 libc::read(
                     tun_fd,
@@ -751,6 +875,7 @@ fn run_tun_thread(
                             tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
                             tcp::SocketBuffer::new(vec![0u8; TCP_BUF_SIZE]),
                         );
+                        sock.set_nagle_enabled(false);
                         sock.set_timeout(Some(SmolDuration::from_secs(90)));
                         sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
                         let listen_ep = IpListenEndpoint {
@@ -761,8 +886,8 @@ fn run_tun_thread(
                             continue;
                         }
                         let handle = sockets.add(sock);
-                        let (up_tx, up_rx) = mpsc::channel(64);
-                        let (down_tx, down_rx) = mpsc::channel(64);
+                        let (up_tx, up_rx) = mpsc::channel(256);
+                        let (down_tx, down_rx) = mpsc::channel(256);
                         spawn_tcp_bridge(
                             &rt,
                             tunnel.clone(),
@@ -770,12 +895,16 @@ fn run_tun_thread(
                             key.dst_port,
                             up_rx,
                             down_tx,
+                            Arc::clone(&logs),
+                            Arc::clone(&first_tcp_ok),
                         );
                         flows.insert(
                             key,
                             FlowEntry {
                                 handle,
                                 up_tx,
+                                up_pending: VecDeque::new(),
+                                up_pending_bytes: 0,
                                 down_rx,
                                 up_fin_sent: false,
                                 down_fin_seen: false,
@@ -783,8 +912,6 @@ fn run_tun_thread(
                                 created_at: Instant::now(),
                             },
                         );
-                        // Immediately hand the SYN packet to smoltcp so the new socket leaves Listen state
-                        // and binds to this exact 4-tuple before the next packet is processed.
                         dev.rx.push_back(pkt);
                         let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
                         continue;
@@ -810,8 +937,11 @@ fn run_tun_thread(
                             dst_port,
                             Arc::clone(&dns_cache),
                             dns_tx.clone(),
+                            Arc::clone(&logs),
+                            Arc::clone(&first_dns_ok),
+                            Arc::clone(&last_dns_warn_ms),
                         );
-                    } else if cfg.block_quic && dst_port == 443 {
+                    } else if cfg.block_quic && (dst_port == 443 || dst_port == 80) {
                         if let Some(icmp) = build_icmp_port_unreachable(&pkt) {
                             pending_writes.push_back(icmp);
                         }
@@ -821,34 +951,22 @@ fn run_tun_thread(
             }
         }
 
-        // Poll smoltcp state machine.
-        let now_smol = SmolInstant::now();
-        let _ = iface.poll(now_smol, &mut dev, &mut sockets);
+        let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
 
-        // Pump bidirectional bytes between smoltcp sockets and tunnel stream bridges.
+        // Pump bidirectional bytes with strict zero-drop FIFO queues.
         let mut dead_keys = Vec::new();
         for (&key, flow) in flows.iter_mut() {
             let sock = sockets.get_mut::<tcp::Socket>(flow.handle);
+            flow.flush_up(sock, &logs);
 
-            // Receive from app (TUN) -> tunnel.
             if sock.can_recv() {
                 if let Ok(n) = sock.recv_slice(&mut tmp_tcp) {
                     if n > 0 {
-                        if flow
-                            .up_tx
-                            .try_send(FlowUp::Data(tmp_tcp[..n].to_vec()))
-                            .is_err()
-                        {
-                            // If channel closed, abort socket.
-                            if flow.up_tx.is_closed() {
-                                sock.abort();
-                            }
-                        }
+                        flow.enqueue_up(FlowUp::Data(tmp_tcp[..n].to_vec()), sock, &logs);
                     }
                 }
             }
 
-            // Detect FIN from app -> tunnel.
             if !flow.up_fin_sent
                 && matches!(
                     sock.state(),
@@ -856,10 +974,9 @@ fn run_tun_thread(
                 )
             {
                 flow.up_fin_sent = true;
-                let _ = flow.up_tx.try_send(FlowUp::Fin);
+                flow.enqueue_up(FlowUp::Fin, sock, &logs);
             }
 
-            // Drain tunnel -> app (TUN).
             while let Ok(msg) = flow.down_rx.try_recv() {
                 match msg {
                     FlowDown::Data(chunk) => flow.down_pending.extend(chunk),
@@ -872,7 +989,10 @@ fn run_tun_thread(
                 }
             }
             if !flow.down_pending.is_empty() && sock.can_send() {
-                let take = flow.down_pending.len().min(sock.send_capacity() - sock.send_queue());
+                let take = flow
+                    .down_pending
+                    .len()
+                    .min(sock.send_capacity() - sock.send_queue());
                 if take > 0 {
                     let mut slice = Vec::with_capacity(take);
                     for _ in 0..take {
@@ -890,6 +1010,7 @@ fn run_tun_thread(
             }
 
             if sock.state() == tcp::State::Closed
+                && flow.up_pending.is_empty()
                 && flow.created_at.elapsed() > Duration::from_millis(200)
             {
                 dead_keys.push(key);
@@ -902,7 +1023,6 @@ fn run_tun_thread(
             }
         }
 
-        // Emit any newly generated TCP/RST/ACK packets.
         let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
         while let Some(out) = dev.tx.pop_front() {
             pending_writes.push_back(out);
@@ -911,14 +1031,9 @@ fn run_tun_thread(
             pending_writes.push_back(dns_reply);
         }
 
-        // Flush outgoing packets to TUN fd.
         while let Some(pkt) = pending_writes.front() {
             let n = unsafe {
-                libc::write(
-                    tun_fd,
-                    pkt.as_ptr() as *const libc::c_void,
-                    pkt.len(),
-                )
+                libc::write(tun_fd, pkt.as_ptr() as *const libc::c_void, pkt.len())
             };
             if n < 0 {
                 let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
@@ -946,10 +1061,20 @@ fn run_tun_thread(
 mod tests {
     use super::*;
 
-    fn build_ipv4_tcp_syn(src_ip: [u8; 4], src_port: u16, dst_ip: [u8; 4], dst_port: u16, seq: u32) -> Vec<u8> {
-        let mut pkt = vec![0u8; 40];
+    fn build_ipv4_tcp(
+        src_ip: [u8; 4],
+        src_port: u16,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let total = 40 + payload.len();
+        let mut pkt = vec![0u8; total];
         pkt[0] = 0x45;
-        pkt[2..4].copy_from_slice(&40u16.to_be_bytes());
+        pkt[2..4].copy_from_slice(&(total as u16).to_be_bytes());
         pkt[8] = 64;
         pkt[9] = 6;
         pkt[12..16].copy_from_slice(&src_ip);
@@ -960,20 +1085,99 @@ mod tests {
         pkt[20..22].copy_from_slice(&src_port.to_be_bytes());
         pkt[22..24].copy_from_slice(&dst_port.to_be_bytes());
         pkt[24..28].copy_from_slice(&seq.to_be_bytes());
-        pkt[32] = 0x50; // data offset = 5 words (20B)
-        pkt[33] = 0x02; // SYN
+        pkt[28..32].copy_from_slice(&ack.to_be_bytes());
+        pkt[32] = 0x50;
+        pkt[33] = flags;
         pkt[34..36].copy_from_slice(&64240u16.to_be_bytes());
+        pkt[40..].copy_from_slice(payload);
 
-        let mut pseudo = Vec::with_capacity(32);
+        let tcp_len = (20 + payload.len()) as u16;
+        let mut pseudo = Vec::with_capacity(12 + tcp_len as usize);
         pseudo.extend_from_slice(&src_ip);
         pseudo.extend_from_slice(&dst_ip);
         pseudo.push(0);
         pseudo.push(6);
-        pseudo.extend_from_slice(&20u16.to_be_bytes());
-        pseudo.extend_from_slice(&pkt[20..40]);
+        pseudo.extend_from_slice(&tcp_len.to_be_bytes());
+        pseudo.extend_from_slice(&pkt[20..]);
         let ck = internet_checksum(&pseudo);
         pkt[36..38].copy_from_slice(&ck.to_be_bytes());
         pkt
+    }
+
+    fn build_ipv4_tcp_syn(
+        src_ip: [u8; 4],
+        src_port: u16,
+        dst_ip: [u8; 4],
+        dst_port: u16,
+        seq: u32,
+    ) -> Vec<u8> {
+        build_ipv4_tcp(src_ip, src_port, dst_ip, dst_port, seq, 0, 0x02, &[])
+    }
+
+    #[test]
+    fn smoltcp_full_tcp_handshake_data_and_reply() {
+        let mut dev = QueueDevice {
+            rx: VecDeque::new(),
+            tx: VecDeque::new(),
+            mtu: 1400,
+        };
+        let mut iface = make_iface(&mut dev, Ipv4Addr::new(10, 77, 0, 2), None);
+        let mut sockets = SocketSet::new(vec![]);
+
+        let dst_ip = IpAddress::Ipv4(Ipv4Address::new(93, 184, 216, 34));
+        let mut sock = tcp::Socket::new(
+            tcp::SocketBuffer::new(vec![0u8; 16384]),
+            tcp::SocketBuffer::new(vec![0u8; 16384]),
+        );
+        sock.set_nagle_enabled(false);
+        sock.listen(IpListenEndpoint {
+            addr: Some(dst_ip),
+            port: 80,
+        })
+        .unwrap();
+        let handle = sockets.add(sock);
+
+        // 1. Client SYN -> expect SYN-ACK.
+        dev.rx.push_back(build_ipv4_tcp_syn(
+            [10, 77, 0, 2],
+            45000,
+            [93, 184, 216, 34],
+            80,
+            1000,
+        ));
+        iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+        let syn_ack = dev.tx.pop_front().expect("expected SYN-ACK");
+        let srv_seq = u32::from_be_bytes([syn_ack[24], syn_ack[25], syn_ack[26], syn_ack[27]]);
+
+        // 2. Client ACK + HTTP GET -> expect Established and data readable.
+        let req = b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n";
+        dev.rx.push_back(build_ipv4_tcp(
+            [10, 77, 0, 2],
+            45000,
+            [93, 184, 216, 34],
+            80,
+            1001,
+            srv_seq + 1,
+            0x18,
+            req,
+        ));
+        iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+        let s = sockets.get_mut::<tcp::Socket>(handle);
+        assert_eq!(s.state(), tcp::State::Established);
+        let mut got = vec![0u8; 128];
+        let n = s.recv_slice(&mut got).unwrap();
+        assert_eq!(&got[..n], req);
+
+        // 3. Server sends HTTP response -> expect IPv4 TCP packet emitted to TUN.
+        let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK";
+        s.send_slice(resp).unwrap();
+        dev.tx.clear();
+        iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+        let out = dev
+            .tx
+            .iter()
+            .find(|p| p.len() >= 40 + resp.len() && &p[40..40 + resp.len()] == resp);
+        assert!(out.is_some(), "expected HTTP response packet back to TUN");
     }
 
     #[test]
@@ -997,7 +1201,13 @@ mod tests {
         })
         .unwrap();
         let h1 = sockets.add(s1);
-        dev.rx.push_back(build_ipv4_tcp_syn([10, 77, 0, 2], 40001, [1, 1, 1, 1], 443, 100));
+        dev.rx.push_back(build_ipv4_tcp_syn(
+            [10, 77, 0, 2],
+            40001,
+            [1, 1, 1, 1],
+            443,
+            100,
+        ));
         iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
         assert_eq!(sockets.get::<tcp::Socket>(h1).state(), tcp::State::SynReceived);
 
@@ -1011,7 +1221,13 @@ mod tests {
         })
         .unwrap();
         let h2 = sockets.add(s2);
-        dev.rx.push_back(build_ipv4_tcp_syn([10, 77, 0, 2], 40002, [1, 1, 1, 1], 443, 200));
+        dev.rx.push_back(build_ipv4_tcp_syn(
+            [10, 77, 0, 2],
+            40002,
+            [1, 1, 1, 1],
+            443,
+            200,
+        ));
         iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
         assert_eq!(sockets.get::<tcp::Socket>(h1).state(), tcp::State::SynReceived);
         assert_eq!(sockets.get::<tcp::Socket>(h2).state(), tcp::State::SynReceived);

@@ -107,6 +107,8 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
     val probeError by vm.probeError.collectAsState()
     val apps by vm.installedApps.collectAsState()
     val nativeVersion by vm.nativeVersion.collectAsState()
+    val selfTest by vm.selfTest.collectAsState()
+    val testingHealth by vm.testingHealth.collectAsState()
 
     val activeProfile = profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull()
 
@@ -183,9 +185,12 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                 SubPage.SETTINGS -> SettingsScreen(
                     settings = settings,
                     nativeVersion = nativeVersion,
+                    certSha256 = vm.certSha256,
                     onUpdate = vm::updateSettings,
+                    onApplyPreset = vm::applyPreset,
                     onOpenSplitTunnel = { subPage = SubPage.SPLIT_TUNNEL },
                     onExportBackup = vm::exportBackup,
+                    onImportBackup = vm::importBackup,
                     onBack = { subPage = SubPage.NONE }
                 )
                 SubPage.SPLIT_TUNNEL -> SplitTunnelScreen(
@@ -203,17 +208,23 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                         telemetry = telemetry,
                         rxHistory = rxHistory,
                         txHistory = txHistory,
+                        selfTest = selfTest,
+                        testingHealth = testingHealth,
                         onToggleConnect = ::toggleConnect,
+                        onReconnect = vm::reconnectTunnel,
+                        onRunHealthCheck = vm::runSelfTest,
                         onModeChange = { mode -> vm.updateSettings { it.copy(tunnelMode = mode) } },
                         onOpenSettings = { subPage = SubPage.SETTINGS },
                         onOpenProfiles = { tab = Tab.PROFILES },
-                        onOpenResolvers = { tab = Tab.RESOLVERS }
+                        onOpenResolvers = { tab = Tab.RESOLVERS },
+                        onOpenLogs = { tab = Tab.LOGS }
                     )
                     Tab.PROFILES -> ProfilesScreen(
                         profiles = profiles,
                         activeProfileId = activeProfile?.id,
                         onSelect = vm::selectProfile,
                         onImportUri = vm::importUri,
+                        onDuplicate = vm::duplicateProfile,
                         onSaveManual = vm::saveProfileManual,
                         onDelete = vm::deleteProfile
                     )
@@ -228,12 +239,18 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                         onToggleActiveResolver = vm::toggleActiveResolver,
                         onUseTopResolvers = vm::setActiveResolvers,
                         onAddCandidates = vm::addCandidateResolvers,
+                        onRemoveCandidate = vm::removeCandidateResolver,
                         onResetCandidates = vm::resetCandidateResolvers,
+                        onClearResults = vm::clearProbeResults,
                         onStartProbe = vm::runProbeScan,
                         onCancelProbe = vm::cancelProbe
                     )
                     Tab.LOGS -> LogsScreen(
                         logs = logs,
+                        connected = telemetry.isConnected,
+                        selfTest = selfTest,
+                        testingHealth = testingHealth,
+                        onRunHealthCheck = vm::runSelfTest,
                         onClear = vm::clearLogs
                     )
                 }

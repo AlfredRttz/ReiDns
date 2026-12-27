@@ -35,8 +35,30 @@ jobs:
           ./target/release/reidns-bench --server 127.0.0.1:15353 --uri "$URI" --bytes 65536 --loss 0.0 --pipeline 8
           ./target/release/reidns-bench --server 127.0.0.1:15353 --uri "$URI" --bytes 32768 --loss 0.10 --carriers txt,null,svcb --pipeline 8
           ./target/release/reidns-client probe --uri "$URI" --resolvers 127.0.0.1:15353 --carriers txt,svcb,null,https,aaaa,a,cname
-          kill "$SPID" 2>/dev/null || true
-          wait "$SPID" 2>/dev/null || true
+          # End-to-end client SOCKS5/HTTP integrity test (verifies zero dropped bytes on >64KB payload)
+          python3 - <<'PY' &
+          import http.server
+          class H(http.server.BaseHTTPRequestHandler):
+              def do_GET(self):
+                  body = b"REIDNS_" + (b"0123456789ABCDEF" * 6250)
+                  self.send_response(200)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  self.wfile.write(body)
+              def log_message(self, *a): pass
+          http.server.HTTPServer(("127.0.0.1", 18080), H).serve_forever()
+          PY
+          HPID=$!
+          ./target/release/reidns-client run --uri "$URI" --resolver 127.0.0.1:15353 --socks 127.0.0.1:18088 --http 127.0.0.1:18089 --stats-secs 0 &
+          CPID=$!
+          sleep 1
+          HTTP_LEN=$(curl -sS --max-time 15 -x http://127.0.0.1:18089 http://127.0.0.1:18080/test | wc -c)
+          SOCKS_LEN=$(curl -sS --max-time 15 --socks5-hostname 127.0.0.1:18088 http://127.0.0.1:18080/test | wc -c)
+          echo "HTTP_LEN=$HTTP_LEN SOCKS_LEN=$SOCKS_LEN"
+          test "$HTTP_LEN" -eq 100007
+          test "$SOCKS_LEN" -eq 100007
+          kill "$CPID" "$HPID" "$SPID" 2>/dev/null || true
+          wait "$CPID" "$HPID" "$SPID" 2>/dev/null || true
           rm -rf "$TMP"
 
   build-linux:
@@ -165,20 +187,21 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
-      - name: Configure optional release keystore
+      - name: Configure permanent release keystore
         id: ks
         env:
           SIGNING_KEYSTORE_B64: ${{ secrets.SIGNING_KEYSTORE_B64 }}
         run: |
-          if [ -n "${SIGNING_KEYSTORE_B64:-}" ]; then
-            echo "$SIGNING_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/reidns-release.jks"
-            echo "path=$RUNNER_TEMP/reidns-release.jks" >> "$GITHUB_OUTPUT"
-          else
-            echo "path=" >> "$GITHUB_OUTPUT"
+          if [ -z "${SIGNING_KEYSTORE_B64:-}" ]; then
+            echo "::error::SIGNING_KEYSTORE_B64 secret is missing! Refusing to build with an ephemeral debug keystore."
+            exit 1
           fi
-      - name: Assemble APKs
+          echo "$SIGNING_KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/reidns-release.jks"
+          echo "path=$RUNNER_TEMP/reidns-release.jks" >> "$GITHUB_OUTPUT"
+      - name: Assemble signed APKs
         working-directory: android
         env:
+          REIDNS_REQUIRE_SIGNING: "1"
           REIDNS_KEYSTORE_PATH: ${{ steps.ks.outputs.path }}
           REIDNS_KEYSTORE_PASSWORD: ${{ secrets.SIGNING_KEYSTORE_PASSWORD }}
           REIDNS_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
@@ -195,6 +218,12 @@ jobs:
 
           gradle --no-daemon assembleRelease -PreidnsAbi=all -PreidnsVersionCode="${GITHUB_RUN_NUMBER}"
           cp app/build/outputs/apk/release/app-release.apk ../dist-apk/ReiDns-universal.apk
+
+          APKSIGNER=$(find "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            echo "=== Signing Certificate Verification ==="
+            "$APKSIGNER" verify --print-certs ../dist-apk/ReiDns-arm64-v8a.apk | tee ../dist-apk/SIGNING_CERT.txt
+          fi
 
           ls -lh ../dist-apk/
       - uses: actions/upload-artifact@v4
@@ -232,6 +261,10 @@ jobs:
         run: |
           VER=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
           TAG="reidns-b${GITHUB_RUN_NUMBER}"
-          gh release create "$TAG" dist/* \
+          CERT_LINE=""
+          if [ -f dist/SIGNING_CERT.txt ]; then
+            CERT_LINE=$(grep -m1 'SHA-256 digest:' dist/SIGNING_CERT.txt || true)
+          fi
+          gh release create "$TAG" dist/*.apk dist/reidns-* dist/SHA256SUMS.txt \
             --title "ReiDns v${VER} - Build #${GITHUB_RUN_NUMBER}" \
-            --notes "ReiDns v${VER}: original Rust DNS tunnel suite — Android APKs (VPN TUN via in-process smoltcp + SOCKS5/HTTP proxy + Resolver Lab + Split Tunneling), Linux/Windows CLI clients, and static musl Linux server."
+            --notes "ReiDns v${VER}: zero-drop FIFO TUN/tunnel queues, Open+Data+Fin coalescing, parallel carrier probing, adaptive pipeline & max_down (TC=1 fallback), live DNS+HTTP health check, upgraded Android UI, and permanent release signing (${CERT_LINE:-verified})."

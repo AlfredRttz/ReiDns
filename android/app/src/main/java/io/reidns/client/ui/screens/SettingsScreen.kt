@@ -1,7 +1,11 @@
 package io.reidns.client.ui.screens
 
+import android.content.ClipboardManager
+import android.content.Context
+import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -19,6 +23,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -38,10 +44,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.reidns.client.BuildConfig
 import io.reidns.client.model.ALL_CARRIERS
 import io.reidns.client.model.AppSettings
+import io.reidns.client.model.SpeedPreset
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.theme.SignalColors
 
@@ -49,9 +58,12 @@ import io.reidns.client.ui.theme.SignalColors
 fun SettingsScreen(
     settings: AppSettings,
     nativeVersion: String,
+    certSha256: String,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
+    onApplyPreset: (SpeedPreset) -> Unit,
     onOpenSplitTunnel: () -> Unit,
     onExportBackup: () -> String,
+    onImportBackup: (String) -> Result<Int>,
     onBack: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -74,6 +86,37 @@ fun SettingsScreen(
                 Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = SignalColors.TextPrimary)
             }
             Text("Settings", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
+        }
+
+        // Speed Presets
+        BentoCard(modifier = Modifier.fillMaxWidth()) {
+            SectionLabel("SPEED PRESET")
+            Spacer(Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                SpeedPreset.entries.forEach { preset ->
+                    val selected = settings.pipeline == preset.pipeline && settings.idlePollMs == preset.idlePollMs
+                    FilterChip(
+                        selected = selected,
+                        onClick = { onApplyPreset(preset) },
+                        label = {
+                            Column {
+                                Text(preset.label.uppercase(), fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                                Text("pipe=${preset.pipeline}", fontSize = 9.sp, color = SignalColors.TextMuted)
+                            }
+                        }
+                    )
+                }
+            }
+            Text(
+                "Higher pipeline increases speed on high-RTT resolvers; reconnect after changing.",
+                color = SignalColors.TextMuted,
+                fontSize = 11.sp
+            )
         }
 
         // Local Proxy Ports
@@ -116,22 +159,16 @@ fun SettingsScreen(
             Spacer(Modifier.height(8.dp))
             Text("Carrier Override", fontSize = 12.sp, color = SignalColors.TextSecondary)
             Spacer(Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                listOf("", "auto", "txt", "svcb").forEach { c ->
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                (listOf("", "auto") + ALL_CARRIERS).forEach { c ->
                     val label = if (c.isEmpty()) "URI" else c.uppercase()
                     FilterChip(
                         selected = settings.carrierOverride == c,
                         onClick = { onUpdate { s -> s.copy(carrierOverride = c) } },
                         label = { Text(label, fontSize = 10.sp) }
-                    )
-                }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                ALL_CARRIERS.filterNot { it in listOf("txt", "svcb") }.forEach { c ->
-                    FilterChip(
-                        selected = settings.carrierOverride == c,
-                        onClick = { onUpdate { s -> s.copy(carrierOverride = c) } },
-                        label = { Text(c.uppercase(), fontSize = 10.sp) }
                     )
                 }
             }
@@ -147,16 +184,27 @@ fun SettingsScreen(
                 }
             }
             Spacer(Modifier.height(8.dp))
+            Text("EDNS UDP Payload Cap", fontSize = 12.sp, color = SignalColors.TextSecondary)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(512, 900, 1232, 1400).forEach { sz ->
+                    FilterChip(
+                        selected = settings.ednsUdpSize == sz,
+                        onClick = { onUpdate { s -> s.copy(ednsUdpSize = sz) } },
+                        label = { Text("${sz}B", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = pipeText,
                     onValueChange = {
                         pipeText = it
-                        it.toIntOrNull()?.takeIf { v -> v in 1..32 }?.let { v ->
+                        it.toIntOrNull()?.takeIf { v -> v in 1..48 }?.let { v ->
                             onUpdate { s -> s.copy(pipeline = v) }
                         }
                     },
-                    label = { Text("Pipeline") },
+                    label = { Text("Pipeline (1-48)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     modifier = Modifier.weight(1f)
@@ -219,8 +267,18 @@ fun SettingsScreen(
                     modifier = Modifier.weight(0.8f)
                 )
             }
+            Spacer(Modifier.height(4.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53").forEach { d ->
+                    FilterChip(
+                        selected = settings.remoteDns == d,
+                        onClick = { onUpdate { s -> s.copy(remoteDns = d) } },
+                        label = { Text(d, fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                    )
+                }
+            }
             Spacer(Modifier.height(8.dp))
-            ToggleRow("Reject QUIC (UDP/443 fast HTTPS)", settings.blockQuic) { v ->
+            ToggleRow("Reject QUIC (UDP 443/80 fast TCP)", settings.blockQuic) { v ->
                 onUpdate { s -> s.copy(blockQuic = v) }
             }
             ToggleRow("IPv6 inside VPN (experimental)", settings.enableIpv6) { v ->
@@ -256,25 +314,70 @@ fun SettingsScreen(
             SectionLabel("ABOUT & BACKUP")
             Spacer(Modifier.height(6.dp))
             Text(
-                "ReiDns Android  ·  Core v$nativeVersion  ·  Proto v1",
+                "ReiDns Android v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE}) · Core v$nativeVersion",
                 color = SignalColors.TextSecondary,
                 fontSize = 12.sp,
                 fontFamily = FontFamily.Monospace
             )
             Text(
-                "Original Rust sans-IO engine + in-process smoltcp TUN",
+                "Zero-drop Rust sans-IO engine + smoltcp TUN",
                 color = SignalColors.TextMuted,
                 fontSize = 11.sp
             )
-            Spacer(Modifier.height(10.dp))
-            OutlinedButton(
-                onClick = { copyText(ctx, "ReiDns Backup JSON", onExportBackup()) },
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, SignalColors.BorderBright)
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable { copyText(ctx, "APK Signing SHA-256", certSha256) }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = SignalColors.Mint)
-                Spacer(Modifier.width(6.dp))
-                Text("Copy Profiles Backup JSON", color = SignalColors.TextPrimary, fontSize = 12.sp)
+                Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = SignalColors.Mint)
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("SIGNING CERT SHA-256 (tap to copy)", color = SignalColors.TextMuted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+                    Text(
+                        certSha256,
+                        color = SignalColors.Mint,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { copyText(ctx, "ReiDns Backup JSON", onExportBackup()) },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, SignalColors.BorderBright),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = SignalColors.Mint)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Export JSON", color = SignalColors.TextPrimary, fontSize = 11.sp)
+                }
+                OutlinedButton(
+                    onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                        if (clip.isBlank()) {
+                            Toast.makeText(ctx, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+                        } else {
+                            onImportBackup(clip)
+                                .onSuccess { Toast.makeText(ctx, "Restored backup ($it profiles)", Toast.LENGTH_SHORT).show() }
+                                .onFailure { Toast.makeText(ctx, it.message ?: "Invalid backup", Toast.LENGTH_LONG).show() }
+                        }
+                    },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, SignalColors.BorderBright),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = SignalColors.Ice)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Import JSON", color = SignalColors.TextPrimary, fontSize = 11.sp)
+                }
             }
         }
         Spacer(Modifier.height(12.dp))

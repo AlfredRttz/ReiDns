@@ -1,5 +1,7 @@
 package io.reidns.client.ui.screens
 
+import android.content.ClipboardManager
+import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -21,6 +23,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Stop
@@ -30,6 +36,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -63,14 +70,26 @@ fun ResolversScreen(
     probeError: String?,
     onToggleCarrier: (String) -> Unit,
     onToggleActiveResolver: (String) -> Unit,
-    onUseTopResolvers: (List<String>) -> Unit,
+    onUseTopResolvers: (List<String>, Boolean) -> Unit,
     onAddCandidates: (String) -> Unit,
+    onRemoveCandidate: (String) -> Unit,
     onResetCandidates: () -> Unit,
+    onClearResults: () -> Unit,
     onStartProbe: () -> Unit,
     onCancelProbe: () -> Unit
 ) {
     val ctx = LocalContext.current
     var showAddDialog by remember { mutableStateOf(false) }
+    var sortByCarriers by remember { mutableStateOf(false) }
+    var expandedResolver by remember { mutableStateOf<String?>(null) }
+
+    val sortedResults = remember(probeResults, sortByCarriers) {
+        if (!sortByCarriers) {
+            probeResults.sortedWith(compareBy({ !it.reachable }, { if (it.reachable) it.bestRttMs else Int.MAX_VALUE }))
+        } else {
+            probeResults.sortedWith(compareBy({ !it.reachable }, { -it.workingCarriers.size }, { if (it.reachable) it.bestRttMs else Int.MAX_VALUE }))
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -114,9 +133,8 @@ fun ResolversScreen(
 
         Spacer(Modifier.height(8.dp))
 
-        // Active Pool Summary
         Text(
-            text = "ACTIVE POOL (${activeResolvers.size}): ${activeResolvers.joinToString(", ")}",
+            text = "ACTIVE (${activeResolvers.size}): ${activeResolvers.joinToString(", ")}",
             color = SignalColors.Mint,
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace
@@ -124,7 +142,6 @@ fun ResolversScreen(
 
         Spacer(Modifier.height(8.dp))
 
-        // Carrier Probe Chips
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -149,7 +166,7 @@ fun ResolversScreen(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                "Probing ${candidateResolvers.size} resolvers across ${selectedCarriers.size} carrier(s)…",
+                "Parallel scan: ${candidateResolvers.size} resolvers × ${selectedCarriers.size} carrier(s)…",
                 color = SignalColors.TextSecondary,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace
@@ -161,36 +178,50 @@ fun ResolversScreen(
             Text(probeError, color = SignalColors.Coral, fontSize = 12.sp)
         }
 
-        val reachable = probeResults.filter { it.reachable }
+        val reachable = sortedResults.filter { it.reachable }
         if (reachable.isNotEmpty()) {
             Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 OutlinedButton(
                     onClick = {
                         val top = reachable.take(3).map { it.resolver }
-                        onUseTopResolvers(top)
-                        Toast.makeText(ctx, "Using top ${top.size} resolvers", Toast.LENGTH_SHORT).show()
+                        onUseTopResolvers(top, true)
+                        Toast.makeText(ctx, "Applied top ${top.size} resolvers", Toast.LENGTH_SHORT).show()
                     },
                     shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SignalColors.Mint.copy(alpha = 0.5f))
+                    border = BorderStroke(1.dp, SignalColors.Mint.copy(alpha = 0.55f))
                 ) {
-                    Text("Use Top 3", color = SignalColors.Mint, fontSize = 12.sp)
+                    Text("Top 3 + Apply", color = SignalColors.Mint, fontSize = 11.sp)
                 }
                 OutlinedButton(
                     onClick = {
                         val best = listOf(reachable.first().resolver)
-                        onUseTopResolvers(best)
-                        Toast.makeText(ctx, "Selected ${best.first()}", Toast.LENGTH_SHORT).show()
+                        onUseTopResolvers(best, true)
+                        Toast.makeText(ctx, "Applied ${best.first()}", Toast.LENGTH_SHORT).show()
                     },
                     shape = RoundedCornerShape(10.dp),
                     border = BorderStroke(1.dp, SignalColors.BorderBright)
                 ) {
-                    Text("Use Fastest", color = SignalColors.TextPrimary, fontSize = 12.sp)
+                    Text("Fastest", color = SignalColors.TextPrimary, fontSize = 11.sp)
+                }
+                FilterChip(
+                    selected = sortByCarriers,
+                    onClick = { sortByCarriers = !sortByCarriers },
+                    label = { Text(if (sortByCarriers) "Sort: Carriers" else "Sort: RTT", fontSize = 10.sp) }
+                )
+                TextButton(onClick = onClearResults) {
+                    Text("Clear", fontSize = 11.sp, color = SignalColors.TextMuted)
                 }
             }
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
         if (probeResults.isEmpty() && !probing) {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -214,7 +245,7 @@ fun ResolversScreen(
                     }
                 }
                 items(candidateResolvers, key = { it }) { ip ->
-                    val active = activeResolvers.contains(ip) || activeResolvers.contains("$ip:53")
+                    val active = activeResolvers.any { it.removeSuffix(":53") == ip.removeSuffix(":53") }
                     BentoCard(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -227,8 +258,18 @@ fun ResolversScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Text(ip, fontFamily = FontFamily.Monospace, fontSize = 14.sp, color = SignalColors.TextPrimary)
-                            if (active) {
-                                SignalBadge("ACTIVE", SignalColors.Mint)
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                if (active) {
+                                    SignalBadge("ACTIVE", SignalColors.Mint)
+                                }
+                                if (candidateResolvers.size > 1) {
+                                    IconButton(
+                                        onClick = { onRemoveCandidate(ip) },
+                                        modifier = Modifier.size(28.dp)
+                                    ) {
+                                        Icon(Icons.Rounded.Close, contentDescription = "Remove", tint = SignalColors.TextMuted, modifier = Modifier.size(15.dp))
+                                    }
+                                }
                             }
                         }
                     }
@@ -236,8 +277,17 @@ fun ResolversScreen(
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                items(probeResults, key = { it.resolver }) { r ->
-                    val active = activeResolvers.contains(r.resolver) || activeResolvers.contains(r.resolver.removeSuffix(":53"))
+                item {
+                    Text(
+                        "${reachable.size} / ${sortedResults.size} reachable · tap card for carrier breakdown",
+                        color = SignalColors.TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                items(sortedResults, key = { it.resolver }) { r ->
+                    val active = activeResolvers.any { it.removeSuffix(":53") == r.resolver.removeSuffix(":53") }
+                    val expanded = expandedResolver == r.resolver
                     val rttColor = when {
                         !r.reachable -> SignalColors.Coral
                         r.bestRttMs < 150 -> SignalColors.Mint
@@ -247,15 +297,19 @@ fun ResolversScreen(
                     BentoCard(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable(enabled = r.reachable) { onToggleActiveResolver(r.resolver) },
-                        borderColor = if (active) SignalColors.Mint.copy(alpha = 0.6f) else SignalColors.Border
+                            .clickable { expandedResolver = if (expanded) null else r.resolver },
+                        borderColor = if (active) SignalColors.Mint.copy(alpha = 0.65f) else SignalColors.Border
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
                                 if (r.serverTagOk) {
                                     Icon(Icons.Rounded.VerifiedUser, contentDescription = "Verified", tint = SignalColors.Mint, modifier = Modifier.size(16.dp))
                                 }
@@ -270,14 +324,26 @@ fun ResolversScreen(
                                     Icon(Icons.Rounded.CheckCircle, contentDescription = "In pool", tint = SignalColors.Mint, modifier = Modifier.size(15.dp))
                                 }
                             }
-                            SignalBadge(
-                                text = if (r.reachable) "${r.bestRttMs} ms" else "FAIL",
-                                accent = rttColor
-                            )
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                SignalBadge(
+                                    text = if (r.reachable) "${r.bestRttMs} ms" else "FAIL",
+                                    accent = rttColor
+                                )
+                                Icon(
+                                    if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                                    contentDescription = null,
+                                    tint = SignalColors.TextMuted,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
                         Spacer(Modifier.height(6.dp))
                         if (r.reachable) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 r.workingCarriers.forEach { c ->
                                     SignalBadge(
                                         c.uppercase(),
@@ -294,6 +360,51 @@ fun ResolversScreen(
                                 color = SignalColors.TextSecondary
                             )
                         }
+                        if (expanded) {
+                            Spacer(Modifier.height(10.dp))
+                            r.details.forEach { d ->
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 2.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Text(d.carrier.uppercase(), fontFamily = FontFamily.Monospace, fontSize = 11.sp, color = SignalColors.TextSecondary)
+                                    Text(
+                                        text = when {
+                                            d.ok && d.serverTagOk -> "OK · ${d.rttMs}ms · ${d.maxUdpPayload}B"
+                                            d.ok -> "TAG MISMATCH"
+                                            else -> "TIMEOUT / BLOCKED"
+                                        },
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        color = if (d.ok && d.serverTagOk) SignalColors.Mint else SignalColors.Coral
+                                    )
+                                }
+                            }
+                            if (r.reachable) {
+                                Spacer(Modifier.height(8.dp))
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    OutlinedButton(
+                                        onClick = { onToggleActiveResolver(r.resolver) },
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, SignalColors.BorderBright)
+                                    ) {
+                                        Text(if (active) "Remove from Pool" else "Toggle in Pool", fontSize = 11.sp)
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            onUseTopResolvers(listOf(r.resolver), true)
+                                            Toast.makeText(ctx, "Using ${r.resolver}", Toast.LENGTH_SHORT).show()
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, SignalColors.Mint.copy(alpha = 0.55f))
+                                    ) {
+                                        Text("Use Only + Apply", color = SignalColors.Mint, fontSize = 11.sp)
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -307,13 +418,24 @@ fun ResolversScreen(
             containerColor = SignalColors.Card,
             title = { Text("Add Resolvers") },
             text = {
-                OutlinedTextField(
-                    value = text,
-                    onValueChange = { text = it },
-                    label = { Text("IP or IP:port (comma / newline)") },
-                    minLines = 4,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = text,
+                        onValueChange = { text = it },
+                        label = { Text("IP or IP:port (comma / newline)") },
+                        minLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    TextButton(onClick = {
+                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                        if (clip.isNotBlank()) text = if (text.isBlank()) clip else "$text\n$clip"
+                    }) {
+                        Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Paste from clipboard")
+                    }
+                }
             },
             confirmButton = {
                 Button(onClick = {

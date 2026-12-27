@@ -4,6 +4,9 @@ dist-linux/
 dist-windows/
 dist-apk/
 *.key
+*.jks
+*.keystore
+signing.env
 server.toml
 .DS_Store
 android/.gradle/

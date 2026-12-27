@@ -8,6 +8,7 @@ plugins {
 
 val abiSplitFilter = (project.findProperty("reidnsAbi") as? String)?.trim().orEmpty()
 val signingStorePath = System.getenv("REIDNS_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+val requireReleaseSigning = System.getenv("REIDNS_REQUIRE_SIGNING") == "1"
 
 android {
     namespace = "io.reidns.client"
@@ -18,7 +19,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = (project.findProperty("reidnsVersionCode") as? String)?.toIntOrNull() ?: 1
-        versionName = "0.1.0"
+        versionName = "0.2.0"
 
         ndk {
             when (abiSplitFilter) {
@@ -49,6 +50,8 @@ android {
             )
             signingConfig = if (signingConfigs.findByName("release") != null) {
                 signingConfigs.getByName("release")
+            } else if (requireReleaseSigning) {
+                throw GradleException("REIDNS_REQUIRE_SIGNING=1 but release keystore is missing!")
             } else {
                 signingConfigs.getByName("debug")
             }

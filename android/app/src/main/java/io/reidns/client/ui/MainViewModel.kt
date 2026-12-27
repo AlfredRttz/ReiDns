@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.reidns.client.ReiDnsApp
@@ -14,7 +15,9 @@ import io.reidns.client.model.CarrierProbe
 import io.reidns.client.model.DEFAULT_PUBLIC_RESOLVERS
 import io.reidns.client.model.LogItem
 import io.reidns.client.model.ProbeResult
+import io.reidns.client.model.SelfTestReport
 import io.reidns.client.model.ServerProfile
+import io.reidns.client.model.SpeedPreset
 import io.reidns.client.model.Telemetry
 import io.reidns.client.nativebridge.ReiDnsNative
 import io.reidns.client.service.ReiDnsService
@@ -29,6 +32,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.util.UUID
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -54,10 +58,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _telemetry = MutableStateFlow(Telemetry())
     val telemetry: StateFlow<Telemetry> = _telemetry.asStateFlow()
 
-    private val _rxHistory = MutableStateFlow(List(28) { 0L })
+    private val _rxHistory = MutableStateFlow(List(32) { 0L })
     val rxHistory: StateFlow<List<Long>> = _rxHistory.asStateFlow()
 
-    private val _txHistory = MutableStateFlow(List(28) { 0L })
+    private val _txHistory = MutableStateFlow(List(32) { 0L })
     val txHistory: StateFlow<List<Long>> = _txHistory.asStateFlow()
 
     private val _logs = MutableStateFlow<List<LogItem>>(emptyList())
@@ -78,11 +82,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _installedApps = MutableStateFlow<List<AppEntry>>(emptyList())
     val installedApps: StateFlow<List<AppEntry>> = _installedApps.asStateFlow()
 
+    private val _selfTest = MutableStateFlow<SelfTestReport?>(null)
+    val selfTest: StateFlow<SelfTestReport?> = _selfTest.asStateFlow()
+
+    private val _testingHealth = MutableStateFlow(false)
+    val testingHealth: StateFlow<Boolean> = _testingHealth.asStateFlow()
+
     private val _nativeVersion = MutableStateFlow(
-        if (ReiDnsNative.loaded) runCatching { ReiDnsNative.nativeVersion() }.getOrDefault("0.1.0")
+        if (ReiDnsNative.loaded) runCatching { ReiDnsNative.nativeVersion() }.getOrDefault("0.2.0")
         else "unavailable"
     )
     val nativeVersion: StateFlow<String> = _nativeVersion.asStateFlow()
+
+    val certSha256: String = computeCertSha256(application)
 
     private var lastLogId = 0L
     private var probeJob: Job? = null
@@ -101,10 +113,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val newItems = parseLogs(logsRaw)
                     if (newItems.isNotEmpty()) {
                         lastLogId = newItems.last().id
-                        _logs.value = (_logs.value + newItems).takeLast(300)
+                        _logs.value = (_logs.value + newItems).takeLast(400)
                     }
                 }
-                delay(750L)
+                delay(700L)
             }
         }
     }
@@ -148,10 +160,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val updated = _profiles.value + profile
         _profiles.value = updated
         repo.saveProfiles(updated)
-        if (_activeProfileId.value == null) {
+        if (_activeProfileId.value.isNullOrBlank()) {
             selectProfile(profile.id)
         }
         return Result.success(profile)
+    }
+
+    fun duplicateProfile(id: String) {
+        val src = _profiles.value.firstOrNull { it.id == id } ?: return
+        val copy = src.copy(id = UUID.randomUUID().toString(), name = "${src.name} (Copy)")
+        val updated = _profiles.value + copy
+        _profiles.value = updated
+        repo.saveProfiles(updated)
     }
 
     fun saveProfileManual(
@@ -208,7 +228,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         _profiles.value = updated
         repo.saveProfiles(updated)
-        if (_activeProfileId.value == null) selectProfile(profile.id)
+        if (_activeProfileId.value.isNullOrBlank()) selectProfile(profile.id)
         return Result.success(profile)
     }
 
@@ -227,22 +247,38 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repo.saveSettings(updated)
     }
 
+    fun applyPreset(preset: SpeedPreset) {
+        updateSettings {
+            it.copy(
+                pipeline = preset.pipeline,
+                idlePollMs = preset.idlePollMs,
+                ednsUdpSize = preset.ednsUdpSize,
+                enableFec = preset.enableFec
+            )
+        }
+    }
+
     fun toggleActiveResolver(ip: String) {
+        val clean = ip.removeSuffix(":53")
         val cur = _activeResolvers.value.toMutableList()
-        if (cur.contains(ip)) {
-            if (cur.size > 1) cur.remove(ip)
+        val matchIdx = cur.indexOfFirst { it.removeSuffix(":53") == clean }
+        if (matchIdx >= 0) {
+            if (cur.size > 1) cur.removeAt(matchIdx)
         } else {
-            cur.add(ip)
+            cur.add(clean)
         }
         _activeResolvers.value = cur
         repo.saveActiveResolvers(cur)
     }
 
-    fun setActiveResolvers(list: List<String>) {
-        val clean = list.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+    fun setActiveResolvers(list: List<String>, reconnectIfRunning: Boolean = false) {
+        val clean = list.map { it.trim().removeSuffix(":53") }.filter { it.isNotEmpty() }.distinct()
         if (clean.isEmpty()) return
         _activeResolvers.value = clean
         repo.saveActiveResolvers(clean)
+        if (reconnectIfRunning && (_telemetry.value.isConnected || _telemetry.value.isBusy)) {
+            reconnectTunnel()
+        }
     }
 
     fun addCandidateResolvers(raw: String) {
@@ -255,9 +291,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repo.saveCandidateResolvers(merged)
     }
 
+    fun removeCandidateResolver(ip: String) {
+        val updated = _candidateResolvers.value.filterNot { it == ip }
+        if (updated.isNotEmpty()) {
+            _candidateResolvers.value = updated
+            repo.saveCandidateResolvers(updated)
+        }
+    }
+
     fun resetCandidateResolvers() {
         _candidateResolvers.value = DEFAULT_PUBLIC_RESOLVERS
         repo.saveCandidateResolvers(DEFAULT_PUBLIC_RESOLVERS)
+    }
+
+    fun clearProbeResults() {
+        _probeResults.value = emptyList()
+        _probeError.value = null
     }
 
     fun toggleProbeCarrier(carrier: String) {
@@ -308,6 +357,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _probing.value = false
     }
 
+    fun runSelfTest() {
+        if (!ReiDnsNative.loaded || !_telemetry.value.isConnected) {
+            _selfTest.value = SelfTestReport(
+                dnsOk = false,
+                dnsError = "Connect first",
+                httpOk = false,
+                httpError = "Connect first"
+            )
+            return
+        }
+        _testingHealth.value = true
+        viewModelScope.launch(Dispatchers.IO) {
+            val raw = ReiDnsNative.nativeRunSelfTestJson(8000)
+            _selfTest.value = parseSelfTest(raw)
+            _testingHealth.value = false
+        }
+    }
+
     fun clearLogs() {
         if (ReiDnsNative.loaded) {
             ReiDnsNative.nativeClearLogs()
@@ -317,7 +384,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun startTunnel() {
+        _selfTest.value = null
         ReiDnsService.start(getApplication())
+    }
+
+    fun reconnectTunnel() {
+        _selfTest.value = null
+        ReiDnsService.reconnect(getApplication())
     }
 
     fun stopTunnel() {
@@ -325,6 +398,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun exportBackup(): String = repo.exportBackupJson()
+
+    fun importBackup(raw: String): Result<Int> {
+        val res = repo.importBackupJson(raw)
+        if (res.isSuccess) {
+            _profiles.value = repo.loadProfiles()
+            _activeProfileId.value = repo.loadActiveProfileId() ?: _profiles.value.firstOrNull()?.id
+            _activeResolvers.value = repo.loadActiveResolvers()
+            _candidateResolvers.value = repo.loadCandidateResolvers()
+        }
+        return res
+    }
 
     fun loadInstalledApps() {
         if (_installedApps.value.isNotEmpty()) return
@@ -396,9 +480,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             activeStreams = o.optLong("active_streams", 0L),
             totalStreams = o.optLong("total_streams", 0L),
             reconnects = o.optLong("reconnects", 0L),
+            effectiveMaxDown = o.optInt("effective_max_down", 1232),
+            activePipeline = o.optInt("active_pipeline", 0),
+            dnsErrors = o.optLong("dns_errors", 0L),
+            truncatedReplies = o.optLong("truncated_replies", 0L),
+            serverRefused = o.optLong("server_refused", 0L),
             lastError = o.optString("last_error", "")
         )
     }.getOrDefault(Telemetry())
+
+    private fun parseSelfTest(raw: String): SelfTestReport = runCatching {
+        val o = JSONObject(raw)
+        SelfTestReport(
+            dnsOk = o.optBoolean("dns_ok", false),
+            dnsRttMs = o.optInt("dns_rtt_ms", 0),
+            dnsServer = o.optString("dns_server", ""),
+            dnsAnswers = o.optInt("dns_answers", 0),
+            dnsError = o.optString("dns_error", ""),
+            httpOk = o.optBoolean("http_ok", false),
+            httpRttMs = o.optInt("http_rtt_ms", 0),
+            httpStatus = o.optInt("http_status", 0),
+            httpTarget = o.optString("http_target", ""),
+            httpError = o.optString("http_error", "")
+        )
+    }.getOrElse { SelfTestReport(dnsError = it.message ?: "parse error", httpError = "parse error") }
 
     private fun parseLogs(raw: String): List<LogItem> = runCatching {
         val arr = JSONArray(raw)
@@ -462,4 +567,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             list to null
         }.getOrElse { emptyList<ProbeResult>() to (it.message ?: "Failed to parse probe results") }
     }
+
+    @Suppress("DEPRECATION")
+    private fun computeCertSha256(app: Application): String = runCatching {
+        val pm = app.packageManager
+        val sig = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val info = pm.getPackageInfo(app.packageName, PackageManager.GET_SIGNING_CERTIFICATES)
+            info.signingInfo?.apkContentsSigners?.firstOrNull()
+        } else {
+            val info = pm.getPackageInfo(app.packageName, PackageManager.GET_SIGNATURES)
+            info.signatures?.firstOrNull()
+        } ?: return@runCatching "unknown"
+        val md = MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+        md.joinToString(":") { String.format("%02X", it) }
+    }.getOrDefault("unknown")
 }

@@ -11,6 +11,21 @@ enum class SplitMode(val id: String, val label: String) {
     ONLY("only", "Only Selected")
 }
 
+enum class SpeedPreset(
+    val id: String,
+    val label: String,
+    val pipeline: Int,
+    val idlePollMs: Int,
+    val ednsUdpSize: Int,
+    val enableFec: Boolean,
+    val desc: String
+) {
+    ECO("eco", "Eco", 8, 750, 1232, true, "Low battery & quiet"),
+    BALANCED("balanced", "Balanced", 16, 500, 1232, true, "Best daily mix"),
+    TURBO("turbo", "Turbo", 24, 350, 1232, true, "High throughput"),
+    MAX("max", "Max", 32, 250, 1232, true, "Aggressive speed")
+}
+
 data class ServerProfile(
     val id: String,
     val name: String,
@@ -30,8 +45,8 @@ data class AppSettings(
     val carrierOverride: String = "",
     val encodingOverride: String = "",
     val modeOverride: String = "",
-    val pipeline: Int = 8,
-    val idlePollMs: Int = 600,
+    val pipeline: Int = 16,
+    val idlePollMs: Int = 500,
     val enableFec: Boolean = true,
     val enableCompression: Boolean = true,
     val tcpDns: Boolean = false,
@@ -69,11 +84,31 @@ data class Telemetry(
     val activeStreams: Long = 0L,
     val totalStreams: Long = 0L,
     val reconnects: Long = 0L,
+    val effectiveMaxDown: Int = 1232,
+    val activePipeline: Int = 0,
+    val dnsErrors: Long = 0L,
+    val truncatedReplies: Long = 0L,
+    val serverRefused: Long = 0L,
     val lastError: String = ""
 ) {
     val isConnected: Boolean get() = state == "connected"
     val isBusy: Boolean get() = state == "probing" || state == "handshaking" || state == "reconnecting"
+    val okRatioPct: Int
+        get() = if (queriesSent > 0L) ((responsesOk * 100L) / queriesSent).toInt().coerceIn(0, 100) else 0
 }
+
+data class SelfTestReport(
+    val dnsOk: Boolean = false,
+    val dnsRttMs: Int = 0,
+    val dnsServer: String = "",
+    val dnsAnswers: Int = 0,
+    val dnsError: String = "",
+    val httpOk: Boolean = false,
+    val httpRttMs: Int = 0,
+    val httpStatus: Int = 0,
+    val httpTarget: String = "",
+    val httpError: String = ""
+)
 
 data class LogItem(
     val id: Long,
@@ -144,4 +179,9 @@ fun formatRate(bps: Long): String {
     val kb = bps / 1024.0
     if (kb < 1024.0) return String.format("%.1f KB/s", kb)
     return String.format("%.2f MB/s", kb / 1024.0)
+}
+
+fun formatDuration(seconds: Long): String {
+    val sec = seconds.coerceAtLeast(0L)
+    return String.format("%02d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60)
 }

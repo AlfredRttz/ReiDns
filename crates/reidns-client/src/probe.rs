@@ -3,7 +3,7 @@ use rand_core::{OsRng, RngCore};
 use reidns_proto::codec::LabelEncoding;
 use reidns_proto::config::ClientUri;
 use reidns_proto::frame::{pack_meta, unpack_meta, PKT_PROBE};
-use reidns_proto::wire::{build_query, parse_data_response, Carrier};
+use reidns_proto::wire::{build_query, parse_data_response_detailed, Carrier};
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,6 +11,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 use tokio::sync::Semaphore;
+
+pub type ProbeProtectFn = Arc<dyn Fn(i32) -> bool + Send + Sync>;
 
 /// Preferred order when auto-selecting a carrier from probe results.
 /// Balances raw payload capacity, resolver compatibility, and stealth flexibility.
@@ -67,6 +69,33 @@ pub async fn probe_single_carrier(
     edns_udp_size: u16,
     timeout: Duration,
 ) -> Result<(u32, u16, u8, bool), String> {
+    probe_single_carrier_protected(
+        resolver,
+        domain,
+        enc,
+        expected_tag,
+        carrier,
+        stealth,
+        edns_udp_size,
+        timeout,
+        None,
+    )
+    .await
+}
+
+/// Protected variant used inside Android VPN mode so probes never loop through TUN.
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_single_carrier_protected(
+    resolver: SocketAddr,
+    domain: &str,
+    enc: LabelEncoding,
+    expected_tag: [u8; 4],
+    carrier: Carrier,
+    stealth: bool,
+    edns_udp_size: u16,
+    timeout: Duration,
+    protect: Option<&ProbeProtectFn>,
+) -> Result<(u32, u16, u8, bool), String> {
     let bind_addr = if resolver.is_ipv6() {
         "[::]:0"
     } else {
@@ -76,10 +105,13 @@ pub async fn probe_single_carrier(
         .await
         .map_err(|e| format!("bind: {e}"))?;
 
-    let mut qid = (OsRng.next_u32() as u16).max(1);
-    if qid == 0 {
-        qid = 1;
+    #[cfg(unix)]
+    if let Some(f) = protect {
+        use std::os::unix::io::AsRawFd;
+        let _ = f(sock.as_raw_fd());
     }
+
+    let qid = (OsRng.next_u32() as u16).max(1);
     let mut payload = [0u8; 5];
     payload[0] = pack_meta(PKT_PROBE);
     OsRng.fill_bytes(&mut payload[1..5]);
@@ -98,7 +130,7 @@ pub async fn probe_single_carrier(
         .map_err(|e| format!("recv: {e}"))?;
     let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
-    let raw = parse_data_response(&buf[..n], qid, enc).map_err(|e| e.to_string())?;
+    let raw = parse_data_response_detailed(&buf[..n], qid, enc).map_err(|e| e.to_string())?;
     if raw.len() < 8 {
         return Err("short probe reply".into());
     }
@@ -113,7 +145,6 @@ pub async fn probe_single_carrier(
 }
 
 fn pick_best_carrier(details: &[CarrierProbeInfo]) -> Option<(String, u32)> {
-    // Prefer carriers matching our throughput priority order, choosing lowest RTT among top tier.
     let mut candidates: Vec<(&CarrierProbeInfo, usize)> = details
         .iter()
         .filter(|d| d.ok && d.server_tag_ok)
@@ -127,7 +158,6 @@ fn pick_best_carrier(details: &[CarrierProbeInfo]) -> Option<(String, u32)> {
     if candidates.is_empty() {
         return None;
     }
-    // Group high-capacity carriers (txt, svcb, null, https) ahead of address/cname fallbacks.
     candidates.sort_by_key(|(d, rank)| {
         let tier = if *rank <= 3 { 0usize } else { 1usize };
         (tier, d.rtt_ms, *rank)
@@ -218,19 +248,33 @@ pub async fn probe_resolvers(
                 }
             };
 
-            let mut details = Vec::with_capacity(carrier_list.len());
+            // Probe all carriers for this resolver concurrently so scans complete 4x-7x faster.
+            let mut chs = Vec::with_capacity(carrier_list.len());
+            for c in carrier_list {
+                let d = domain.clone();
+                let cancel_c = Arc::clone(&cancel);
+                chs.push(tokio::spawn(async move {
+                    if cancel_c.load(Ordering::Relaxed) {
+                        return (c, Err("cancelled".to_string()));
+                    }
+                    let r =
+                        probe_single_carrier(addr, &d, enc, tag, c, stealth, 1232, timeout).await;
+                    (c, r)
+                }));
+            }
+
+            let mut details = Vec::with_capacity(chs.len());
             let mut max_udp = 0u16;
             let mut supports_compress = false;
             let mut supports_fec = false;
             let mut any_tag_ok = false;
             let mut last_err = None;
 
-            for c in &carrier_list {
-                if cancel.load(Ordering::Relaxed) {
-                    break;
-                }
-                match probe_single_carrier(addr, &domain, enc, tag, *c, stealth, 1232, timeout).await
-                {
+            for ch in chs {
+                let Ok((c, res)) = ch.await else {
+                    continue;
+                };
+                match res {
                     Ok((rtt_ms, udp, flags, tag_ok)) => {
                         if tag_ok {
                             any_tag_ok = true;

@@ -107,8 +107,8 @@ class PreferencesRepo(context: Context) {
                 carrierOverride = o.optString("carrierOverride", ""),
                 encodingOverride = o.optString("encodingOverride", ""),
                 modeOverride = o.optString("modeOverride", ""),
-                pipeline = o.optInt("pipeline", 8).coerceIn(1, 32),
-                idlePollMs = o.optInt("idlePollMs", 600).coerceIn(100, 5000),
+                pipeline = o.optInt("pipeline", 16).coerceIn(1, 48),
+                idlePollMs = o.optInt("idlePollMs", 500).coerceIn(100, 5000),
                 enableFec = o.optBoolean("enableFec", true),
                 enableCompression = o.optBoolean("enableCompression", true),
                 tcpDns = o.optBoolean("tcpDns", false),
@@ -184,11 +184,59 @@ class PreferencesRepo(context: Context) {
     fun exportBackupJson(): String {
         return JSONObject().apply {
             put("app", "ReiDns")
-            put("version", 1)
+            put("version", 2)
             put("profiles", JSONArray(prefs.getString("profiles", "[]") ?: "[]"))
             put("active_profile_id", loadActiveProfileId() ?: "")
             put("active_resolvers", JSONArray(loadActiveResolvers()))
             put("candidate_resolvers", JSONArray(loadCandidateResolvers()))
         }.toString(2)
+    }
+
+    fun importBackupJson(raw: String): Result<Int> = runCatching {
+        val o = JSONObject(raw.trim())
+        if (o.optString("app") != "ReiDns") {
+            throw IllegalArgumentException("Not a ReiDns backup JSON")
+        }
+        var count = 0
+        val pArr = o.optJSONArray("profiles")
+        if (pArr != null) {
+            val list = buildList {
+                for (i in 0 until pArr.length()) {
+                    val item = pArr.getJSONObject(i)
+                    val uri = item.optString("uri", "")
+                    if (uri.isBlank()) continue
+                    val domArr = item.optJSONArray("domains") ?: JSONArray()
+                    val domains = List(domArr.length()) { idx -> domArr.optString(idx) }.filter { it.isNotBlank() }
+                    add(
+                        ServerProfile(
+                            id = item.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                            name = item.optString("name", "ReiDns Server"),
+                            uri = uri,
+                            domains = domains,
+                            pubkeyB64 = item.optString("pubkeyB64", ""),
+                            fingerprint = item.optString("fingerprint", ""),
+                            carrier = item.optString("carrier", "auto"),
+                            encoding = item.optString("encoding", "base36"),
+                            mode = item.optString("mode", "speed")
+                        )
+                    )
+                }
+            }
+            if (list.isNotEmpty()) {
+                saveProfiles(list)
+                count = list.size
+                val activeId = o.optString("active_profile_id", "")
+                saveActiveProfileId(list.firstOrNull { it.id == activeId }?.id ?: list.first().id)
+            }
+        }
+        o.optJSONArray("active_resolvers")?.let { arr ->
+            val list = List(arr.length()) { arr.optString(it).trim() }.filter { it.isNotEmpty() }
+            if (list.isNotEmpty()) saveActiveResolvers(list)
+        }
+        o.optJSONArray("candidate_resolvers")?.let { arr ->
+            val list = List(arr.length()) { arr.optString(it).trim() }.filter { it.isNotEmpty() }
+            if (list.isNotEmpty()) saveCandidateResolvers(list)
+        }
+        count
     }
 }

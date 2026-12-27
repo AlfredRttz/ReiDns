@@ -19,6 +19,7 @@ use tokio::task::JoinHandle;
 
 struct RunningEngine {
     tunnel: TunnelHandle,
+    remote_dns: std::net::SocketAddr,
     socks_task: Option<JoinHandle<()>>,
     http_task: Option<JoinHandle<()>>,
     tun: Option<TunHandle>,
@@ -187,6 +188,7 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeSta
         if let Ok(mut g) = st.engine.lock() {
             *g = Some(RunningEngine {
                 tunnel: tunnel_handle,
+                remote_dns,
                 socks_task,
                 http_task,
                 tun,
@@ -276,6 +278,11 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeGet
                 active_streams: 0,
                 total_streams: 0,
                 reconnects: 0,
+                effective_max_down: 0,
+                active_pipeline: 0,
+                dns_errors: 0,
+                truncated_replies: 0,
+                server_refused: 0,
                 last_error: String::new(),
             });
         serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into())
@@ -397,5 +404,48 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeBui
         build_uri_from_input(&parsed).unwrap_or_default()
     }))
     .unwrap_or_default();
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeOnNetworkChanged(
+    _env: JNIEnv,
+    _cls: JClass,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(g) = state().engine.lock() {
+            if let Some(eng) = g.as_ref() {
+                eng.tunnel.client.request_network_reset();
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeRunSelfTestJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+    timeout_ms: jint,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let pair = state()
+            .engine
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|e| (e.tunnel.client.clone(), e.remote_dns)));
+        let Some((client, remote_dns)) = pair else {
+            return serde_json::json!({
+                "dns_ok": false,
+                "dns_error": "tunnel not running",
+                "http_ok": false,
+                "http_error": "tunnel not running"
+            })
+            .to_string();
+        };
+        let dur = Duration::from_millis(timeout_ms.clamp(2000, 15000) as u64);
+        let report = state().rt.block_on(client.self_test(remote_dns, dur));
+        serde_json::to_string(&report).unwrap_or_else(|_| "{}".into())
+    }))
+    .unwrap_or_else(|_| "{}".into());
     to_jstring(&mut env, &out)
 }

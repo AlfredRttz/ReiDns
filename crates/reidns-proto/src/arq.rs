@@ -81,12 +81,18 @@ pub struct SendTracker {
 
 impl SendTracker {
     pub fn new(fec_enabled: bool, max_in_flight: usize) -> Self {
+        Self::new_with_rtt(fec_enabled, max_in_flight, Duration::from_millis(220))
+    }
+
+    pub fn new_with_rtt(fec_enabled: bool, max_in_flight: usize, initial_srtt: Duration) -> Self {
+        let srtt = initial_srtt.clamp(Duration::from_millis(20), Duration::from_millis(1500));
+        let rttvar = (srtt / 3).clamp(Duration::from_millis(15), Duration::from_millis(500));
         Self {
             next_seq: 1,
             highest_acked: 0,
             in_flight: BTreeMap::new(),
-            srtt: Duration::from_millis(120),
-            rttvar: Duration::from_millis(60),
+            srtt,
+            rttvar,
             loss_ewma: 0.0,
             max_in_flight: max_in_flight.max(8),
             fec_enabled,
@@ -101,6 +107,21 @@ impl SendTracker {
         }
     }
 
+    pub fn seed_rtt(&mut self, rtt: Duration) {
+        let clamped = rtt.clamp(Duration::from_millis(10), Duration::from_millis(2000));
+        self.srtt = clamped;
+        self.rttvar = (clamped / 3).clamp(Duration::from_millis(15), Duration::from_millis(600));
+    }
+
+    /// Feeds an external RTT sample (e.g. DNS query-response RTT) so SRTT/RTO stay accurate even
+    /// when traffic is mostly unidirectional.
+    pub fn observe_rtt(&mut self, sample: Duration) {
+        if sample.is_zero() || sample > Duration::from_secs(5) {
+            return;
+        }
+        self.update_rtt(sample);
+    }
+
     pub fn alloc_seq(&mut self) -> u32 {
         let s = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1).max(1);
@@ -108,8 +129,8 @@ impl SendTracker {
     }
 
     pub fn rto(&self) -> Duration {
-        let raw = self.srtt + self.rttvar.mul_f32(3.0);
-        raw.clamp(Duration::from_millis(80), Duration::from_millis(2500))
+        let raw = self.srtt + self.rttvar.mul_f32(3.5);
+        raw.clamp(Duration::from_millis(180), Duration::from_millis(2800))
     }
 
     pub fn can_send(&self, peer_rwnd: u16) -> bool {
@@ -144,7 +165,7 @@ impl SendTracker {
                     self.update_rtt(sample);
                     got_sample = true;
                 }
-                self.loss_ewma *= 0.96;
+                self.loss_ewma *= 0.94;
             }
         }
     }
@@ -159,33 +180,34 @@ impl SendTracker {
         let diff = (sr - s).abs();
         let new_vr = 0.75 * vr + 0.25 * diff;
         let new_sr = 0.875 * sr + 0.125 * s;
-        self.srtt = Duration::from_secs_f32(new_sr.clamp(0.005, 2.0));
-        self.rttvar = Duration::from_secs_f32(new_vr.clamp(0.002, 1.0));
+        self.srtt = Duration::from_secs_f32(new_sr.clamp(0.005, 2.5));
+        self.rttvar = Duration::from_secs_f32(new_vr.clamp(0.005, 1.0));
     }
 
-    /// Returns the oldest packet requiring retransmission (either RTO expired or 3+ SACK gaps).
+    /// Returns the oldest packet requiring retransmission (either RTO expired or confirmed SACK gap).
+    /// Avoids false fast-retransmits when pipelining bursts or experiencing mild DNS resolver jitter.
     pub fn pop_retransmit(&mut self, now: Instant) -> Option<InFlight> {
         let rto = self.rto();
-        let highest_in_flight = self.in_flight.keys().next_back().copied().unwrap_or(0);
-        let highest_seen = highest_in_flight.max(self.highest_acked);
+        let highest_acked = self.highest_acked;
+        let min_fast_age = self.srtt.mul_f32(1.15).max(Duration::from_millis(80));
         let candidate = self.in_flight.iter().find_map(|(&seq, pkt)| {
             let age = now.saturating_duration_since(pkt.sent_at);
-            let fast_gap = highest_seen >= seq.saturating_add(3)
-                && age >= self.srtt.mul_f32(0.5).max(Duration::from_millis(15));
+            // Only fast-retransmit when packets *after* `seq` were actually ACKed by the peer
+            // (never simply because we pipelined multiple unacked packets into the same RTT).
+            let ack_gap = highest_acked >= seq.saturating_add(3) && age >= min_fast_age;
             let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
             let timed_out = age >= rto.mul_f32(cap_backoff);
-            if fast_gap || timed_out {
+            if ack_gap || timed_out {
                 Some(seq)
             } else {
                 None
             }
         })?;
-        // Drop dead packets after max retries to avoid stalling forever on dead sessions.
         let mut pkt = self.in_flight.remove(&candidate)?;
         pkt.sent_at = now;
         pkt.retries += 1;
         self.retransmits += 1;
-        self.loss_ewma = (self.loss_ewma * 0.88 + 0.12).min(0.6);
+        self.loss_ewma = (self.loss_ewma * 0.94 + 0.06).min(0.6);
         Some(pkt)
     }
 
@@ -220,9 +242,10 @@ impl SendTracker {
     }
 
     /// Optional adaptive FEC tag for the next outgoing data packet.
-    /// Returns `Some(FecTag)` when loss >= 2%, keeping wire overhead 0% on clean links.
+    /// Ensures both the tag AND its resulting parity shard fit inside `max_body`.
     pub fn next_fec_tag(&mut self, raw_subframes_len: usize, max_body: usize) -> Option<SubFrame> {
-        if !self.fec_enabled || raw_subframes_len + 4 > max_body {
+        // Tag is 4B; parity frame adds 2B length prefix + 8B SubFrame::FecParity header = 10B.
+        if !self.fec_enabled || raw_subframes_len + 10 > max_body {
             return None;
         }
         if self.fec_block.is_empty() {
@@ -274,12 +297,23 @@ impl SendTracker {
     }
 
     pub fn pop_fec_parity(&mut self, max_bytes: usize) -> Option<SubFrame> {
-        let front = self.pending_parity.front()?;
-        if front.encoded_len() <= max_bytes {
-            self.pending_parity.pop_front()
-        } else {
-            None
+        while let Some(front) = self.pending_parity.front() {
+            let need = front.encoded_len();
+            if need <= max_bytes {
+                return self.pending_parity.pop_front();
+            }
+            // Drop any stale parity shard that can never fit inside the current packet budget.
+            if self.pending_parity.len() > 8 || need > max_bytes.saturating_add(64) {
+                let _ = self.pending_parity.pop_front();
+                continue;
+            }
+            return None;
         }
+        None
+    }
+
+    pub fn clear_fec_overflow(&mut self, max_body: usize) {
+        self.pending_parity.retain(|p| p.encoded_len() <= max_body);
     }
 }
 
@@ -439,19 +473,22 @@ mod tests {
 
     #[test]
     fn send_tracker_fast_retransmit_and_fec() {
-        let mut s = SendTracker::new(true, 32);
+        let mut s = SendTracker::new_with_rtt(true, 32, Duration::from_millis(50));
         let t0 = Instant::now();
         for i in 1..=5 {
             let seq = s.alloc_seq();
             assert_eq!(seq, i);
             s.record_sent(seq, vec![i as u8; 16], t0);
         }
+        // Pipelining 5 unacked packets before any reply must NOT trigger spurious fast-retransmit.
+        assert!(s.pop_retransmit(t0 + Duration::from_millis(40)).is_none());
+
         // ack_seq = 5, received 5,4,3,2 (bits 0,1,2,3), missed 1 (bit 4 = 0).
         s.on_ack(5, 0b01111, t0 + Duration::from_millis(50));
         assert!(s.in_flight.contains_key(&1));
         let rt = s.pop_retransmit(t0 + Duration::from_millis(120)).unwrap();
         assert_eq!(rt.seq, 1);
-        assert!(s.loss_ewma >= 0.10);
+        assert!(s.loss_ewma >= 0.05);
         let new_seq = s.alloc_seq();
         s.record_retransmit(new_seq, rt.body, rt.retries, t0 + Duration::from_millis(120));
         assert_eq!(s.in_flight.len(), 1);

@@ -30,16 +30,23 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.HealthAndSafety
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Radar
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,17 +57,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.reidns.client.model.AppSettings
+import io.reidns.client.model.SelfTestReport
 import io.reidns.client.model.ServerProfile
+import io.reidns.client.model.SpeedPreset
 import io.reidns.client.model.Telemetry
 import io.reidns.client.model.TunnelMode
 import io.reidns.client.model.formatBytes
+import io.reidns.client.model.formatDuration
 import io.reidns.client.model.formatRate
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.components.DualSparkline
@@ -79,13 +91,19 @@ fun TunnelScreen(
     telemetry: Telemetry,
     rxHistory: List<Long>,
     txHistory: List<Long>,
+    selfTest: SelfTestReport?,
+    testingHealth: Boolean,
     onToggleConnect: () -> Unit,
+    onReconnect: () -> Unit,
+    onRunHealthCheck: () -> Unit,
     onModeChange: (TunnelMode) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenProfiles: () -> Unit,
-    onOpenResolvers: () -> Unit
+    onOpenResolvers: () -> Unit,
+    onOpenLogs: () -> Unit
 ) {
     val ctx = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(telemetry.isConnected) {
         while (telemetry.isConnected) {
@@ -112,17 +130,26 @@ fun TunnelScreen(
         else -> "STANDBY"
     }
 
+    val activePreset = SpeedPreset.entries.firstOrNull {
+        it.pipeline == settings.pipeline && it.idlePollMs == settings.idlePollMs
+    }?.label ?: "P${settings.pipeline}"
+
     val pulse = rememberInfiniteTransition(label = "pulse")
     val pulseScale by pulse.animateFloat(
         initialValue = 1f,
         targetValue = 1.07f,
-        animationSpec = infiniteRepeatable(tween(1100), RepeatMode.Reverse),
+        animationSpec = infiniteRepeatable(tween(1000), RepeatMode.Reverse),
         label = "scale"
+    )
+    val ringAlpha by pulse.animateFloat(
+        initialValue = 0.25f,
+        targetValue = 0.7f,
+        animationSpec = infiniteRepeatable(tween(1400), RepeatMode.Reverse),
+        label = "ring"
     )
 
     val uptime = if (telemetry.isConnected && telemetry.connectedSinceMs > 0L) {
-        val sec = ((nowMs - telemetry.connectedSinceMs).coerceAtLeast(0L)) / 1000L
-        String.format("%02d:%02d:%02d", sec / 3600, (sec % 3600) / 60, sec % 60)
+        formatDuration(((nowMs - telemetry.connectedSinceMs).coerceAtLeast(0L)) / 1000L)
     } else "00:00:00"
 
     Column(
@@ -148,8 +175,15 @@ fun TunnelScreen(
                 )
                 SignalBadge(text = stateLabel, accent = accentColor)
             }
-            IconButton(onClick = onOpenSettings) {
-                Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = SignalColors.TextSecondary)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (telemetry.isConnected || telemetry.isBusy) {
+                    IconButton(onClick = onReconnect) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = "Reconnect", tint = SignalColors.TextSecondary)
+                    }
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = SignalColors.TextSecondary)
+                }
             }
         }
 
@@ -187,10 +221,50 @@ fun TunnelScreen(
                     )
                 }
                 if (profile != null) {
-                    SignalBadge(
-                        text = (settings.carrierOverride.ifBlank { profile.carrier }).uppercase(),
-                        accent = SignalColors.Ice
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SignalBadge(text = activePreset.uppercase(), accent = SignalColors.Mint)
+                        SignalBadge(
+                            text = (settings.carrierOverride.ifBlank { profile.carrier }).uppercase(),
+                            accent = SignalColors.Ice
+                        )
+                    }
+                }
+            }
+        }
+
+        // Error Banner when disconnected with error
+        if (telemetry.lastError.isNotBlank() && !telemetry.isConnected) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                color = SignalColors.CoralDim,
+                border = BorderStroke(1.dp, SignalColors.Coral.copy(alpha = 0.5f))
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Rounded.ErrorOutline, contentDescription = null, tint = SignalColors.Coral, modifier = Modifier.size(18.dp))
+                        Text(
+                            text = telemetry.lastError,
+                            color = SignalColors.TextPrimary,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    TextButton(onClick = onOpenLogs) {
+                        Icon(Icons.Rounded.Terminal, contentDescription = null, tint = SignalColors.Coral, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("Logs", color = SignalColors.Coral, fontSize = 11.sp)
+                    }
                 }
             }
         }
@@ -198,7 +272,7 @@ fun TunnelScreen(
         // Main Signal Power Card
         BentoCard(
             modifier = Modifier.fillMaxWidth(),
-            borderColor = if (telemetry.isConnected) SignalColors.Mint.copy(alpha = 0.45f) else SignalColors.Border
+            borderColor = if (telemetry.isConnected) SignalColors.Mint.copy(alpha = 0.5f) else SignalColors.Border
         ) {
             SegmentedModeSwitch(
                 options = listOf("vpn" to "VPN TUN", "proxy" to "LOCAL PROXY"),
@@ -218,35 +292,55 @@ fun TunnelScreen(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(144.dp)
+                        .size(164.dp)
                         .scale(if (telemetry.isBusy) pulseScale else 1f)
                         .clip(CircleShape)
-                        .background(accentColor.copy(alpha = if (telemetry.isConnected) 0.14f else 0.08f))
-                        .border(2.dp, accentColor.copy(alpha = 0.7f), CircleShape)
-                        .clickable { onToggleConnect() },
+                        .background(accentColor.copy(alpha = if (telemetry.isConnected) 0.06f else 0.03f))
+                        .border(
+                            1.dp,
+                            accentColor.copy(alpha = if (telemetry.isConnected || telemetry.isBusy) ringAlpha else 0.2f),
+                            CircleShape
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            imageVector = Icons.Rounded.PowerSettingsNew,
-                            contentDescription = "Connect toggle",
-                            tint = if (telemetry.isConnected) SignalColors.Mint else SignalColors.TextPrimary,
-                            modifier = Modifier.size(44.dp)
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = if (telemetry.isConnected || telemetry.isBusy) "DISCONNECT" else "CONNECT",
-                            color = if (telemetry.isConnected) SignalColors.Mint else SignalColors.TextSecondary,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 1.sp
-                        )
+                    Box(
+                        modifier = Modifier
+                            .size(134.dp)
+                            .clip(CircleShape)
+                            .background(accentColor.copy(alpha = if (telemetry.isConnected) 0.16f else 0.08f))
+                            .border(2.dp, accentColor.copy(alpha = 0.8f), CircleShape)
+                            .clickable {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                onToggleConnect()
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            Icon(
+                                imageVector = Icons.Rounded.PowerSettingsNew,
+                                contentDescription = "Connect toggle",
+                                tint = if (telemetry.isConnected) SignalColors.Mint else SignalColors.TextPrimary,
+                                modifier = Modifier.size(42.dp)
+                            )
+                            Spacer(Modifier.height(4.dp))
+                            Text(
+                                text = when {
+                                    telemetry.isConnected -> "DISCONNECT"
+                                    telemetry.isBusy -> "STOP"
+                                    else -> "CONNECT"
+                                },
+                                color = if (telemetry.isConnected) SignalColors.Mint else SignalColors.TextSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold,
+                                letterSpacing = 1.sp
+                            )
+                        }
                     }
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(14.dp))
 
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -257,17 +351,75 @@ fun TunnelScreen(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = if (telemetry.isConnected) {
-                        "Uptime $uptime  ·  ${telemetry.activeResolver.ifBlank { resolvers.firstOrNull().orEmpty() }}"
-                    } else if (telemetry.lastError.isNotBlank()) {
-                        telemetry.lastError
+                        "$uptime  ·  ${telemetry.activeResolver.ifBlank { resolvers.firstOrNull().orEmpty() }}  ·  ${telemetry.effectiveMaxDown}B"
+                    } else if (telemetry.isBusy) {
+                        "${stateLabel.lowercase().replaceFirstChar { it.uppercase() }} via ${resolvers.size} resolver(s)…"
                     } else {
-                        "${resolvers.size} resolver(s) ready  ·  ${settings.tunnelMode.label} mode"
+                        "${resolvers.size} resolver(s) ready  ·  ${settings.tunnelMode.label} · ${activePreset}"
                     },
-                    color = if (telemetry.lastError.isNotBlank() && !telemetry.isConnected) SignalColors.Coral else SignalColors.TextSecondary,
+                    color = SignalColors.TextSecondary,
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        // Live Health Check Card (proves DNS + HTTP actually traverse the tunnel!)
+        BentoCard(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Rounded.HealthAndSafety, contentDescription = null, tint = SignalColors.Mint, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "TUNNEL HEALTH",
+                        color = SignalColors.TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.7.sp
+                    )
+                }
+                OutlinedButton(
+                    onClick = onRunHealthCheck,
+                    enabled = telemetry.isConnected && !testingHealth,
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, if (telemetry.isConnected) SignalColors.Mint.copy(alpha = 0.5f) else SignalColors.Border)
+                ) {
+                    if (testingHealth) {
+                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = SignalColors.Mint)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Testing…", color = SignalColors.Mint, fontSize = 11.sp)
+                    } else {
+                        Text("Run Check", color = if (telemetry.isConnected) SignalColors.Mint else SignalColors.TextMuted, fontSize = 11.sp)
+                    }
+                }
+            }
+            if (selfTest != null) {
+                Spacer(Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HealthPill(
+                        label = "DNS",
+                        ok = selfTest.dnsOk,
+                        detail = if (selfTest.dnsOk) "${selfTest.dnsRttMs}ms · ${selfTest.dnsAnswers} RR" else selfTest.dnsError.ifBlank { "fail" },
+                        modifier = Modifier.weight(1f)
+                    )
+                    HealthPill(
+                        label = "HTTP 204",
+                        ok = selfTest.httpOk,
+                        detail = if (selfTest.httpOk) "${selfTest.httpRttMs}ms · ${selfTest.httpStatus}" else selfTest.httpError.ifBlank { "fail" },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            } else if (!telemetry.isConnected) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    "Connect to test real DNS resolution and HTTP traffic through the encrypted tunnel.",
+                    color = SignalColors.TextMuted,
+                    fontSize = 11.sp
                 )
             }
         }
@@ -329,22 +481,27 @@ fun TunnelScreen(
         // Telemetry Bento Grid
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MetricCell(
-                label = "RTT",
-                value = if (telemetry.rttMs > 0) "${telemetry.rttMs} ms" else "—",
-                accent = if (telemetry.rttMs in 1..180) SignalColors.Mint else SignalColors.TextPrimary,
+                label = "RTT / RTO",
+                value = if (telemetry.rttMs > 0) "${telemetry.rttMs}/${telemetry.rtoMs}ms" else "—",
+                accent = when {
+                    telemetry.rttMs in 1..200 -> SignalColors.Mint
+                    telemetry.rttMs in 201..450 -> SignalColors.Amber
+                    telemetry.rttMs > 450 -> SignalColors.Coral
+                    else -> SignalColors.TextPrimary
+                },
                 modifier = Modifier.weight(1f)
             )
             MetricCell(
-                label = "Carrier",
-                value = telemetry.activeCarrier.ifBlank { "—" },
+                label = "Carrier / Pipe",
+                value = if (telemetry.activeCarrier.isNotBlank()) "${telemetry.activeCarrier} · ${telemetry.activePipeline.coerceAtLeast(settings.pipeline)}" else "—",
                 accent = SignalColors.Ice,
                 modifier = Modifier.weight(1f)
             )
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MetricCell(
-                label = "Loss",
-                value = String.format("%.1f%%", telemetry.lossPct),
+                label = "Loss / OK",
+                value = String.format("%.1f%% · %d%%", telemetry.lossPct, telemetry.okRatioPct),
                 accent = if (telemetry.lossPct > 10.0) SignalColors.Amber else SignalColors.TextPrimary,
                 modifier = Modifier.weight(1f)
             )
@@ -356,14 +513,15 @@ fun TunnelScreen(
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MetricCell(
-                label = "Retransmits",
-                value = telemetry.retransmits.toString(),
+                label = "RT / FEC",
+                value = "${telemetry.retransmits} / ${telemetry.fecRecovered}",
+                accent = if (telemetry.fecRecovered > 0) SignalColors.Mint else SignalColors.TextPrimary,
                 modifier = Modifier.weight(1f)
             )
             MetricCell(
-                label = "FEC Recov",
-                value = telemetry.fecRecovered.toString(),
-                accent = if (telemetry.fecRecovered > 0) SignalColors.Mint else SignalColors.TextPrimary,
+                label = "DNS Err / TC",
+                value = "${telemetry.dnsErrors} / ${telemetry.truncatedReplies}",
+                accent = if (telemetry.dnsErrors > 0 || telemetry.truncatedReplies > 0) SignalColors.Coral else SignalColors.TextPrimary,
                 modifier = Modifier.weight(1f)
             )
         }
@@ -426,6 +584,46 @@ fun TunnelScreen(
             }
         }
         Spacer(Modifier.height(8.dp))
+    }
+}
+
+@Composable
+private fun HealthPill(
+    label: String,
+    ok: Boolean,
+    detail: String,
+    modifier: Modifier
+) {
+    val accent = if (ok) SignalColors.Mint else SignalColors.Coral
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = accent.copy(alpha = 0.1f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.35f))
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                if (ok) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
+                contentDescription = null,
+                tint = accent,
+                modifier = Modifier.size(15.dp)
+            )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(label, color = accent, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                Text(
+                    detail,
+                    color = SignalColors.TextPrimary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
     }
 }
 

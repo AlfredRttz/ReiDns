@@ -21,8 +21,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify};
 
-const STREAM_RX_BUF_CAP: usize = 256 * 1024;
-const STREAM_IN_BUF_CAP: usize = 512 * 1024;
+const STREAM_RX_BUF_CAP: usize = 512 * 1024;
+const STREAM_IN_BUF_CAP: usize = 1024 * 1024;
 const MAX_RWND_PKTS: u16 = 48;
 
 #[derive(Default)]
@@ -562,16 +562,16 @@ impl Session {
 
         // Priority 1: retransmit an unacked/SACK-missed packet (with fresh outer seq/nonce).
         if let Some(rt) = guard.send_arq.pop_retransmit(now) {
-            if rt.body.len() <= max_body {
+            let pt_raw = DataPlaintext {
+                ack_seq,
+                sack_bits,
+                rwnd,
+                body: rt.body.clone(),
+            };
+            let pt_wire = pt_raw.encode(guard.allow_compress);
+            if pt_wire.len() <= max_total - OUTER_DATA_HDR_LEN - reidns_proto::crypto::AEAD_TAG_LEN {
                 let seq = guard.send_arq.alloc_seq();
                 let hdr = encode_data_header(PKT_DATA, self.id, seq);
-                let pt = DataPlaintext {
-                    ack_seq,
-                    sack_bits,
-                    rwnd,
-                    body: rt.body.clone(),
-                };
-                let pt_wire = pt.encode(guard.allow_compress);
                 let ct = aead_seal(&guard.keys.s2c, false, seq, &hdr, &pt_wire).ok()?;
                 guard
                     .send_arq
@@ -652,7 +652,18 @@ impl Session {
                         used += f.encoded_len();
                         frames.push(f);
                         track_reliable = true;
-                        if !st.tx_buf.is_empty() || st.tx_fin_pending {
+                        // Coalesce StreamFin into the very same packet when the stream just finished!
+                        if st.tx_fin_pending && st.tx_buf.is_empty() && used + 7 <= max_body {
+                            frames.push(SubFrame::StreamFin {
+                                stream_id,
+                                final_offset: st.tx_fin_offset,
+                            });
+                            used += 7;
+                            st.tx_fin_pending = false;
+                            if st.closed_in_arq {
+                                to_remove.push(stream_id);
+                            }
+                        } else if !st.tx_buf.is_empty() || st.tx_fin_pending {
                             reenqueue = true;
                         }
                     } else if st.tx_fin_pending && st.tx_buf.is_empty() && used + 7 <= max_body {
@@ -826,7 +837,7 @@ async fn run_upstream_stream(
         }
     });
 
-    let mut buf = vec![0u8; 8192];
+    let mut buf = vec![0u8; 32768];
     loop {
         if sess.closing.load(Ordering::Relaxed) {
             break;

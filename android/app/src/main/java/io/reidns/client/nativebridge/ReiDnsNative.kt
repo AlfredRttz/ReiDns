@@ -38,4 +38,6 @@ object ReiDnsNative {
     external fun nativeCancelProbe()
     external fun nativeParseUriJson(uri: String): String
     external fun nativeBuildUri(inputJson: String): String
+    external fun nativeOnNetworkChanged()
+    external fun nativeRunSelfTestJson(timeoutMs: Int): String
 }

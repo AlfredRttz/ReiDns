@@ -508,50 +508,79 @@ pub fn build_data_response(
     Ok(pkt)
 }
 
-/// Extracts the tunnel payload bytes from a DNS response packet.
-pub fn parse_data_response(pkt: &[u8], expected_id: u16, enc: LabelEncoding) -> Result<Vec<u8>> {
+/// Detailed failure reason when parsing a DNS tunnel response packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RespIssue {
+    Truncated,
+    Rcode(u8),
+    IdMismatch,
+    Malformed(&'static str),
+}
+
+impl std::fmt::Display for RespIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RespIssue::Truncated => f.write_str("DNS response truncated (TC=1)"),
+            RespIssue::Rcode(r) => write!(f, "DNS rcode={r}"),
+            RespIssue::IdMismatch => f.write_str("response id mismatch"),
+            RespIssue::Malformed(s) => write!(f, "malformed DNS: {s}"),
+        }
+    }
+}
+
+/// Extracts the tunnel payload bytes from a DNS response packet, returning detailed error reasons.
+pub fn parse_data_response_detailed(
+    pkt: &[u8],
+    expected_id: u16,
+    enc: LabelEncoding,
+) -> std::result::Result<Vec<u8>, RespIssue> {
     if pkt.len() < 12 {
-        return Err(Error::MalformedDns("response shorter than 12 bytes"));
+        return Err(RespIssue::Malformed("response shorter than 12 bytes"));
     }
     let id = u16::from_be_bytes([pkt[0], pkt[1]]);
     if id != expected_id {
-        return Err(Error::MalformedDns("response id mismatch"));
+        return Err(RespIssue::IdMismatch);
     }
     let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
     if flags & 0x8000 == 0 {
-        return Err(Error::MalformedDns("expected response"));
+        return Err(RespIssue::Malformed("expected response"));
+    }
+    if flags & 0x0200 != 0 {
+        return Err(RespIssue::Truncated);
     }
     let rcode = (flags & 0x0F) as u8;
     if rcode != RCODE_NOERROR {
-        return Err(Error::MalformedDns("non-NOERROR rcode"));
+        return Err(RespIssue::Rcode(rcode));
     }
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
     let mut off = 12usize;
     for _ in 0..qdcount {
-        let (_, nend) = parse_name(pkt, off)?;
+        let (_, nend) =
+            parse_name(pkt, off).map_err(|_| RespIssue::Malformed("invalid question name"))?;
         off = nend + 4;
         if off > pkt.len() {
-            return Err(Error::MalformedDns("truncated response question"));
+            return Err(RespIssue::Malformed("truncated response question"));
         }
     }
     if ancount == 0 {
-        return Err(Error::MalformedDns("empty answer section"));
+        return Err(RespIssue::Malformed("empty answer section"));
     }
 
     let mut addr_buf = Vec::new();
     let mut addr_type: Option<u16> = None;
     for _ in 0..ancount {
-        let (_, nend) = parse_name(pkt, off)?;
+        let (_, nend) =
+            parse_name(pkt, off).map_err(|_| RespIssue::Malformed("invalid answer name"))?;
         if nend + 10 > pkt.len() {
-            return Err(Error::MalformedDns("truncated answer header"));
+            return Err(RespIssue::Malformed("truncated answer header"));
         }
         let rtype = u16::from_be_bytes([pkt[nend], pkt[nend + 1]]);
         let rdlen = u16::from_be_bytes([pkt[nend + 8], pkt[nend + 9]]) as usize;
         let rstart = nend + 10;
         let rend = rstart + rdlen;
         if rend > pkt.len() {
-            return Err(Error::MalformedDns("truncated answer rdata"));
+            return Err(RespIssue::Malformed("truncated answer rdata"));
         }
         let rdata = &pkt[rstart..rend];
         off = rend;
@@ -563,7 +592,7 @@ pub fn parse_data_response(pkt: &[u8], expected_id: u16, enc: LabelEncoding) -> 
                     let l = rdata[p] as usize;
                     p += 1;
                     if p + l > rdata.len() {
-                        return Err(Error::MalformedDns("truncated TXT chunk"));
+                        return Err(RespIssue::Malformed("truncated TXT chunk"));
                     }
                     out.extend_from_slice(&rdata[p..p + l]);
                     p += l;
@@ -573,27 +602,30 @@ pub fn parse_data_response(pkt: &[u8], expected_id: u16, enc: LabelEncoding) -> 
             QTYPE_NULL => return Ok(rdata.to_vec()),
             QTYPE_SVCB | QTYPE_HTTPS => {
                 if rdata.len() < 7 {
-                    return Err(Error::MalformedDns("truncated SVCB/HTTPS record"));
+                    return Err(RespIssue::Malformed("truncated SVCB/HTTPS record"));
                 }
-                // Priority (2) + target name
-                let (_, mut p) = parse_name(pkt, rstart + 2)?;
+                let (_, mut p) = parse_name(pkt, rstart + 2)
+                    .map_err(|_| RespIssue::Malformed("invalid SVCB target"))?;
                 while p + 4 <= rend {
                     let key = u16::from_be_bytes([pkt[p], pkt[p + 1]]);
                     let vlen = u16::from_be_bytes([pkt[p + 2], pkt[p + 3]]) as usize;
                     p += 4;
                     if p + vlen > rend {
-                        return Err(Error::MalformedDns("truncated SvcParam"));
+                        return Err(RespIssue::Malformed("truncated SvcParam"));
                     }
                     if key == SVC_PARAM_KEY_REIDNS {
                         return Ok(pkt[p..p + vlen].to_vec());
                     }
                     p += vlen;
                 }
-                return Err(Error::MalformedDns("missing reidns SvcParam"));
+                return Err(RespIssue::Malformed("missing reidns SvcParam"));
             }
             QTYPE_CNAME => {
-                let (name, _) = parse_name(pkt, rstart)?;
-                return enc.decode(&name);
+                let (name, _) = parse_name(pkt, rstart)
+                    .map_err(|_| RespIssue::Malformed("invalid CNAME target"))?;
+                return enc
+                    .decode(&name)
+                    .map_err(|_| RespIssue::Malformed("invalid CNAME encoding"));
             }
             QTYPE_AAAA if rdlen == 16 => {
                 addr_type = Some(QTYPE_AAAA);
@@ -613,7 +645,17 @@ pub fn parse_data_response(pkt: &[u8], expected_id: u16, enc: LabelEncoding) -> 
             return Ok(addr_buf[2..2 + len].to_vec());
         }
     }
-    Err(Error::MalformedDns("no usable tunnel answer record"))
+    Err(RespIssue::Malformed("no usable tunnel answer record"))
+}
+
+/// Extracts the tunnel payload bytes from a DNS response packet.
+pub fn parse_data_response(pkt: &[u8], expected_id: u16, enc: LabelEncoding) -> Result<Vec<u8>> {
+    parse_data_response_detailed(pkt, expected_id, enc).map_err(|e| match e {
+        RespIssue::Truncated => Error::MalformedDns("DNS response truncated (TC=1)"),
+        RespIssue::Rcode(_) => Error::MalformedDns("non-NOERROR rcode"),
+        RespIssue::IdMismatch => Error::MalformedDns("response id mismatch"),
+        RespIssue::Malformed(s) => Error::MalformedDns(s),
+    })
 }
 
 /// Builds a realistic benign answer for zone apex / NS / SOA probes so scanners see a normal DNS zone.

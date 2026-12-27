@@ -2,6 +2,7 @@ package io.reidns.client.ui.screens
 
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
@@ -27,6 +28,9 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FileCopy
+import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -61,6 +65,7 @@ fun ProfilesScreen(
     activeProfileId: String?,
     onSelect: (String) -> Unit,
     onImportUri: (String, String?) -> Result<ServerProfile>,
+    onDuplicate: (String) -> Unit,
     onSaveManual: (String?, String, String, String, String, String, String) -> Result<ServerProfile>,
     onDelete: (String) -> Unit
 ) {
@@ -68,6 +73,16 @@ fun ProfilesScreen(
     var showImportDialog by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<ServerProfile?>(null) }
     var showManualDialog by remember { mutableStateOf(false) }
+    var deleteCandidate by remember { mutableStateOf<ServerProfile?>(null) }
+    var query by remember { mutableStateOf("") }
+
+    val filtered = remember(profiles, query) {
+        if (query.isBlank()) profiles
+        else profiles.filter {
+            it.name.contains(query, ignoreCase = true) ||
+                it.domains.any { d -> d.contains(query, ignoreCase = true) }
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -105,6 +120,18 @@ fun ProfilesScreen(
             }
         }
 
+        if (profiles.size > 3) {
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = { Text("Filter profiles…") },
+                leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+
         Spacer(Modifier.height(12.dp))
 
         if (profiles.isEmpty()) {
@@ -119,13 +146,13 @@ fun ProfilesScreen(
             }
         } else {
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(profiles, key = { it.id }) { p ->
+                items(filtered, key = { it.id }) { p ->
                     val isActive = p.id == activeProfileId
                     BentoCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clickable { onSelect(p.id) },
-                        borderColor = if (isActive) SignalColors.Mint.copy(alpha = 0.6f) else SignalColors.Border
+                        borderColor = if (isActive) SignalColors.Mint.copy(alpha = 0.65f) else SignalColors.Border
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -143,20 +170,35 @@ fun ProfilesScreen(
                                 Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SignalColors.TextPrimary)
                             }
                             Row {
-                                IconButton(onClick = { copyText(ctx, "URI", p.uri) }, modifier = Modifier.size(34.dp)) {
-                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy", tint = SignalColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                IconButton(onClick = { copyText(ctx, "URI", p.uri) }, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy", tint = SignalColors.TextSecondary, modifier = Modifier.size(15.dp))
+                                }
+                                IconButton(
+                                    onClick = {
+                                        val share = Intent(Intent.ACTION_SEND).apply {
+                                            type = "text/plain"
+                                            putExtra(Intent.EXTRA_TEXT, p.uri)
+                                        }
+                                        ctx.startActivity(Intent.createChooser(share, "Share ReiDns URI"))
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Share, contentDescription = "Share", tint = SignalColors.TextSecondary, modifier = Modifier.size(15.dp))
+                                }
+                                IconButton(onClick = { onDuplicate(p.id) }, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Rounded.FileCopy, contentDescription = "Duplicate", tint = SignalColors.TextSecondary, modifier = Modifier.size(15.dp))
                                 }
                                 IconButton(
                                     onClick = {
                                         editingProfile = p
                                         showManualDialog = true
                                     },
-                                    modifier = Modifier.size(34.dp)
+                                    modifier = Modifier.size(32.dp)
                                 ) {
-                                    Icon(Icons.Rounded.Edit, contentDescription = "Edit", tint = SignalColors.TextSecondary, modifier = Modifier.size(16.dp))
+                                    Icon(Icons.Rounded.Edit, contentDescription = "Edit", tint = SignalColors.TextSecondary, modifier = Modifier.size(15.dp))
                                 }
-                                IconButton(onClick = { onDelete(p.id) }, modifier = Modifier.size(34.dp)) {
-                                    Icon(Icons.Rounded.Delete, contentDescription = "Delete", tint = SignalColors.Coral, modifier = Modifier.size(16.dp))
+                                IconButton(onClick = { deleteCandidate = p }, modifier = Modifier.size(32.dp)) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "Delete", tint = SignalColors.Coral, modifier = Modifier.size(15.dp))
                                 }
                             }
                         }
@@ -182,9 +224,32 @@ fun ProfilesScreen(
         }
     }
 
+    if (deleteCandidate != null) {
+        val target = deleteCandidate!!
+        AlertDialog(
+            onDismissRequest = { deleteCandidate = null },
+            containerColor = SignalColors.Card,
+            title = { Text("Delete profile?") },
+            text = { Text("Remove \"${target.name}\" (${target.domains.joinToString(", ")})?") },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        onDelete(target.id)
+                        deleteCandidate = null
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = SignalColors.Coral, contentColor = SignalColors.Void)
+                ) { Text("Delete") }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteCandidate = null }) { Text("Cancel") }
+            }
+        )
+    }
+
     if (showImportDialog) {
         var uriText by remember { mutableStateOf("") }
         var nameText by remember { mutableStateOf("") }
+        var errText by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { showImportDialog = false },
             containerColor = SignalColors.Card,
@@ -200,15 +265,22 @@ fun ProfilesScreen(
                     )
                     OutlinedTextField(
                         value = uriText,
-                        onValueChange = { uriText = it },
+                        onValueChange = { uriText = it; errText = null },
                         label = { Text("reidns://...") },
                         minLines = 3,
+                        isError = errText != null,
                         modifier = Modifier.fillMaxWidth()
                     )
+                    if (errText != null) {
+                        Text(errText!!, color = SignalColors.Coral, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    }
                     TextButton(onClick = {
                         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                         val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
-                        if (clip.isNotBlank()) uriText = clip
+                        if (clip.isNotBlank()) {
+                            uriText = clip
+                            errText = null
+                        }
                     }) {
                         Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
@@ -223,12 +295,8 @@ fun ProfilesScreen(
                             showImportDialog = false
                             Toast.makeText(ctx, "Imported ${it.name}", Toast.LENGTH_SHORT).show()
                         }
-                        .onFailure {
-                            Toast.makeText(ctx, it.message ?: "Invalid URI", Toast.LENGTH_LONG).show()
-                        }
-                }) {
-                    Text("Import")
-                }
+                        .onFailure { errText = it.message ?: "Invalid URI" }
+                }) { Text("Import") }
             },
             dismissButton = {
                 TextButton(onClick = { showImportDialog = false }) { Text("Cancel") }
@@ -244,6 +312,7 @@ fun ProfilesScreen(
         var carrier by remember(existing) { mutableStateOf(existing?.carrier ?: "auto") }
         var encoding by remember(existing) { mutableStateOf(existing?.encoding ?: "base36") }
         var mode by remember(existing) { mutableStateOf(existing?.mode ?: "speed") }
+        var errText by remember(existing) { mutableStateOf<String?>(null) }
 
         AlertDialog(
             onDismissRequest = { showManualDialog = false },
@@ -255,8 +324,11 @@ fun ProfilesScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = domains, onValueChange = { domains = it }, label = { Text("Domain(s), comma-separated") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = pubkey, onValueChange = { pubkey = it }, label = { Text("Server Ed25519 Pubkey (base64url)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = domains, onValueChange = { domains = it; errText = null }, label = { Text("Domain(s), comma-separated") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = pubkey, onValueChange = { pubkey = it; errText = null }, label = { Text("Server Ed25519 Pubkey (base64url)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    if (errText != null) {
+                        Text(errText!!, color = SignalColors.Coral, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    }
                     Text("Carrier", fontSize = 11.sp, color = SignalColors.TextSecondary)
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                         (listOf("auto") + ALL_CARRIERS.take(3)).forEach { c ->
@@ -282,7 +354,7 @@ fun ProfilesScreen(
                 Button(onClick = {
                     onSaveManual(existing?.id, name, pubkey, domains, carrier, encoding, mode)
                         .onSuccess { showManualDialog = false }
-                        .onFailure { Toast.makeText(ctx, it.message ?: "Error", Toast.LENGTH_LONG).show() }
+                        .onFailure { errText = it.message ?: "Error" }
                 }) { Text("Save") }
             },
             dismissButton = {
