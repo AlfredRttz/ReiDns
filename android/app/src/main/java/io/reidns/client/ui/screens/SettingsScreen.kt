@@ -50,7 +50,6 @@ import androidx.compose.ui.unit.sp
 import io.reidns.client.BuildConfig
 import io.reidns.client.model.ALL_CARRIERS
 import io.reidns.client.model.AppSettings
-import io.reidns.client.model.SpeedPreset
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.theme.SignalColors
 
@@ -60,7 +59,6 @@ fun SettingsScreen(
     nativeVersion: String,
     certSha256: String,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
-    onApplyPreset: (SpeedPreset) -> Unit,
     onOpenSplitTunnel: () -> Unit,
     onExportBackup: () -> String,
     onImportBackup: (String) -> Result<Int>,
@@ -71,8 +69,6 @@ fun SettingsScreen(
     var httpText by remember(settings.httpPort) { mutableStateOf(settings.httpPort.toString()) }
     var dnsText by remember(settings.remoteDns) { mutableStateOf(settings.remoteDns) }
     var mtuText by remember(settings.tunMtu) { mutableStateOf(settings.tunMtu.toString()) }
-    var pipeText by remember(settings.pipeline) { mutableStateOf(settings.pipeline.toString()) }
-    var pollText by remember(settings.idlePollMs) { mutableStateOf(settings.idlePollMs.toString()) }
     var showAdvancedCarrier by remember { mutableStateOf(settings.carrierOverride.isNotBlank() && settings.carrierOverride != "auto") }
 
     Column(
@@ -87,39 +83,6 @@ fun SettingsScreen(
                 Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = SignalColors.TextPrimary)
             }
             Text("Settings", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
-        }
-
-        // Speed Presets
-        BentoCard(modifier = Modifier.fillMaxWidth()) {
-            SectionLabel("SPEED PRESET")
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                SpeedPreset.entries.forEach { preset ->
-                    val selected = settings.pipeline == preset.pipeline &&
-                        settings.idlePollMs == preset.idlePollMs &&
-                        settings.iranSafe == preset.iranSafe
-                    FilterChip(
-                        selected = selected,
-                        onClick = { onApplyPreset(preset) },
-                        label = {
-                            Column {
-                                Text(preset.label.uppercase(), fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
-                                Text("pipe=${preset.pipeline}", fontSize = 9.sp, color = SignalColors.TextMuted)
-                            }
-                        }
-                    )
-                }
-            }
-            Text(
-                "Higher pipeline increases speed on high-RTT resolvers; reconnect after changing.",
-                color = SignalColors.TextMuted,
-                fontSize = 11.sp
-            )
         }
 
         // Split Tunneling quick card (prominent at top of Settings)
@@ -229,72 +192,13 @@ fun SettingsScreen(
                 }
             }
             Spacer(Modifier.height(8.dp))
-            Text("Shaping Mode", fontSize = 12.sp, color = SignalColors.TextSecondary)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("" to "URI", "speed" to "SPEED", "stealth" to "STEALTH").forEach { (id, lbl) ->
-                    FilterChip(
-                        selected = settings.modeOverride == id,
-                        onClick = { onUpdate { s -> s.copy(modeOverride = id) } },
-                        label = { Text(lbl, fontSize = 10.sp) }
-                    )
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            Text("EDNS UDP Payload Cap", fontSize = 12.sp, color = SignalColors.TextSecondary)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(512, 900, 1232, 1400).forEach { sz ->
-                    FilterChip(
-                        selected = settings.ednsUdpSize == sz,
-                        onClick = { onUpdate { s -> s.copy(ednsUdpSize = sz) } },
-                        label = { Text("${sz}B", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
-                    )
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = pipeText,
-                    onValueChange = {
-                        pipeText = it
-                        it.toIntOrNull()?.takeIf { v -> v in 1..128 }?.let { v ->
-                            onUpdate { s -> s.copy(pipeline = v) }
-                        }
-                    },
-                    label = { Text("Pipeline (1-128)") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-                OutlinedTextField(
-                    value = pollText,
-                    onValueChange = {
-                        pollText = it
-                        it.toIntOrNull()?.takeIf { v -> v in 100..5000 }?.let { v ->
-                            onUpdate { s -> s.copy(idlePollMs = v) }
-                        }
-                    },
-                    label = { Text("Idle Poll ms") },
-                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-            }
-            Spacer(Modifier.height(8.dp))
             Text(
-                text = "QNAME cap: ${settings.safeQname}..${settings.maxQname} chars (starts safe, scales up automatically)",
-                color = SignalColors.TextMuted,
-                fontSize = 10.sp,
+                text = "Speed Engine: MAX (fixed · pipe=128 · 256-win · auto Q101→Q253 · fast hedge failover)",
+                color = SignalColors.Coffee,
+                fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace
             )
-            ToggleRow("Iran Safe Mode (Q101 · 512B · stealth)", settings.iranSafe) { v ->
-                onUpdate { s ->
-                    s.copy(
-                        iranSafe = v,
-                        maxQname = if (v) 101 else 253,
-                        ednsUdpSize = if (v) 512 else s.ednsUdpSize
-                    )
-                }
-            }
+            Spacer(Modifier.height(8.dp))
             ToggleRow("Adaptive Reed-Solomon FEC", settings.enableFec) { v ->
                 onUpdate { s -> s.copy(enableFec = v) }
             }

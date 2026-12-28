@@ -46,7 +46,6 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -74,7 +73,6 @@ import androidx.compose.ui.unit.sp
 import io.reidns.client.model.AppSettings
 import io.reidns.client.model.SelfTestReport
 import io.reidns.client.model.ServerProfile
-import io.reidns.client.model.SpeedPreset
 import io.reidns.client.model.Telemetry
 import io.reidns.client.model.TunnelMode
 import io.reidns.client.model.formatBytes
@@ -105,7 +103,6 @@ fun TunnelScreen(
     onReconnect: () -> Unit,
     onRunHealthCheck: () -> Unit,
     onModeChange: (TunnelMode) -> Unit,
-    onApplyPreset: (SpeedPreset) -> Unit,
     onPinResolver: (String) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenSplitTunnel: () -> Unit,
@@ -141,10 +138,6 @@ fun TunnelScreen(
         "error" -> "ERROR"
         else -> "STANDBY"
     }
-
-    val activePreset = SpeedPreset.entries.firstOrNull {
-        it.pipeline == settings.pipeline && it.idlePollMs == settings.idlePollMs && it.iranSafe == settings.iranSafe
-    }?.label ?: "P${settings.pipeline}"
 
     val pulse = rememberInfiniteTransition(label = "pulse")
     val pulseScale by pulse.animateFloat(
@@ -234,46 +227,13 @@ fun TunnelScreen(
                 }
                 if (profile != null) {
                     Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SignalBadge(text = activePreset.uppercase(), accent = SignalColors.Coffee)
+                        SignalBadge(text = "MAX", accent = SignalColors.Coffee)
                         SignalBadge(
                             text = if (settings.carrierOverride.isBlank() || settings.carrierOverride == "auto") "AUTO" else settings.carrierOverride.uppercase(),
                             accent = SignalColors.Ice
                         )
                     }
                 }
-            }
-        }
-
-        // Quick Speed & Iran-Safe Preset Strip
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            SpeedPreset.entries.forEach { preset ->
-                val selected = settings.pipeline == preset.pipeline &&
-                    settings.idlePollMs == preset.idlePollMs &&
-                    settings.iranSafe == preset.iranSafe
-                FilterChip(
-                    selected = selected,
-                    onClick = {
-                        onApplyPreset(preset)
-                        Toast.makeText(
-                            ctx,
-                            if (telemetry.isConnected) "${preset.label} saved — reconnect to apply" else "${preset.label} preset active",
-                            Toast.LENGTH_SHORT
-                        ).show()
-                    },
-                    label = {
-                        Text(
-                            text = preset.label.uppercase(),
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
-                        )
-                    }
-                )
             }
         }
 
@@ -435,7 +395,7 @@ fun TunnelScreen(
                         SignalBadge("+${telemetry.standbyResolvers} BAK", SignalColors.TextMuted)
                     }
                     if (telemetry.timeoutStreak > 0) {
-                        SignalBadge("STRIKE ${telemetry.timeoutStreak}/6", SignalColors.Coral)
+                        SignalBadge("STRIKE ${telemetry.timeoutStreak}/2", SignalColors.Coral)
                     }
                 }
             }
@@ -465,7 +425,7 @@ fun TunnelScreen(
                         )
                     }
                     Text(
-                        text = "${orderedPool.size} node(s) · dead-only switch",
+                        text = "${orderedPool.size} node(s) · auto-hedge failover",
                         color = SignalColors.TextMuted,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace

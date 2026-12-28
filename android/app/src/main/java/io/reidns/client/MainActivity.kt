@@ -220,7 +220,6 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                     nativeVersion = nativeVersion,
                     certSha256 = vm.certSha256,
                     onUpdate = vm::updateSettings,
-                    onApplyPreset = vm::applyPreset,
                     onOpenSplitTunnel = {
                         splitBackTarget = SubPage.SETTINGS
                         subPage = SubPage.SPLIT_TUNNEL
@@ -254,7 +253,6 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                         onReconnect = vm::reconnectTunnel,
                         onRunHealthCheck = vm::runSelfTest,
                         onModeChange = { mode -> vm.updateSettings { it.copy(tunnelMode = mode) } },
-                        onApplyPreset = vm::applyPreset,
                         onPinResolver = vm::pinResolver,
                         onOpenSettings = { subPage = SubPage.SETTINGS },
                         onOpenSplitTunnel = {

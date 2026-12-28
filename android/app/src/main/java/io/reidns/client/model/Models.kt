@@ -11,24 +11,6 @@ enum class SplitMode(val id: String, val label: String) {
     ONLY("only", "Only Selected")
 }
 
-enum class SpeedPreset(
-    val id: String,
-    val label: String,
-    val pipeline: Int,
-    val idlePollMs: Int,
-    val ednsUdpSize: Int,
-    val enableFec: Boolean,
-    val safeQname: Int,
-    val maxQname: Int,
-    val iranSafe: Boolean,
-    val desc: String
-) {
-    ECO("eco", "Eco", 16, 600, 1232, true, 101, 253, false, "Low battery & quiet"),
-    BALANCED("balanced", "Balanced", 48, 500, 1232, true, 101, 253, false, "Fast daily adaptive"),
-    YOUTUBE("youtube", "YouTube Max", 128, 450, 1232, true, 101, 253, false, "256-window streaming"),
-    IRAN_SAFE("iran_safe", "Iran Safe", 24, 600, 512, true, 101, 101, true, "Q101 + 512B + stealth")
-}
-
 data class ResolverPoolEntry(
     val addr: String,
     val carrier: String,
@@ -61,8 +43,8 @@ data class AppSettings(
     val carrierOverride: String = "",
     val encodingOverride: String = "",
     val modeOverride: String = "",
-    val pipeline: Int = 48,
-    val idlePollMs: Int = 500,
+    val pipeline: Int = 128,
+    val idlePollMs: Int = 450,
     val enableFec: Boolean = true,
     val enableCompression: Boolean = true,
     val tcpDns: Boolean = false,

@@ -19,7 +19,6 @@ import io.reidns.client.model.ProbeResult
 import io.reidns.client.model.ResolverPoolEntry
 import io.reidns.client.model.SelfTestReport
 import io.reidns.client.model.ServerProfile
-import io.reidns.client.model.SpeedPreset
 import io.reidns.client.model.Telemetry
 import io.reidns.client.nativebridge.ReiDnsNative
 import io.reidns.client.service.ReiDnsService
@@ -259,20 +258,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val updated = transform(_settings.value)
         _settings.value = updated
         repo.saveSettings(updated)
-    }
-
-    fun applyPreset(preset: SpeedPreset) {
-        updateSettings {
-            it.copy(
-                pipeline = preset.pipeline,
-                idlePollMs = preset.idlePollMs,
-                ednsUdpSize = preset.ednsUdpSize,
-                enableFec = preset.enableFec,
-                safeQname = preset.safeQname,
-                maxQname = preset.maxQname,
-                iranSafe = preset.iranSafe
-            )
-        }
     }
 
     fun pinResolver(addr: String) {

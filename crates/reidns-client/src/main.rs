@@ -30,8 +30,8 @@ fn print_help() {
              --carrier <auto|txt|null|svcb|https|cname|aaaa|a>\n\
              --enc <base36|base32>\n\
              --mode <speed|stealth>\n\
-             --pipeline <48>              Max concurrent DNS queries in flight (1-128)\n\
-             --idle-poll-ms <500>         Idle long-poll keepalive interval\n\
+             --pipeline <128>             Max concurrent DNS queries in flight (1-128)\n\
+             --idle-poll-ms <450>         Idle long-poll keepalive interval\n\
              --iran-safe                  Conservative mode (QNAME=101, ANS=512, stealth)\n\
              --tcp-dns                    Use RFC 1035 TCP/53 framing\n\
              --no-fec                     Disable adaptive Reed-Solomon FEC\n\
@@ -85,10 +85,10 @@ async fn cmd_run(args: &[String]) -> Result<(), String> {
         mode: flag_val(args, "--mode").unwrap_or_default(),
         pipeline: flag_val(args, "--pipeline")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(48),
+            .unwrap_or(128),
         idle_poll_ms: flag_val(args, "--idle-poll-ms")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(500),
+            .unwrap_or(450),
         iran_safe: has_flag(args, "--iran-safe"),
         enable_fec: !has_flag(args, "--no-fec"),
         enable_compression: !has_flag(args, "--no-compress"),
