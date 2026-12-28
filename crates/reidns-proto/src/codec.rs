@@ -63,14 +63,21 @@ pub fn encode_labels(data: &[u8], enc: LabelEncoding, stealth: bool) -> String {
     out
 }
 
-/// Computes the maximum raw upstream bytes that fit under `base_domain` in a 253-char QNAME.
-pub fn max_upstream_payload(base_domain: &str, enc: LabelEncoding, stealth: bool) -> usize {
+/// Computes the maximum raw upstream bytes that fit under `base_domain` within `max_qname_len`
+/// (capped at RFC 1035's 253-character limit). Enables safe-start `101`-char probing on strict ISPs.
+pub fn max_upstream_payload_with_qname(
+    base_domain: &str,
+    enc: LabelEncoding,
+    stealth: bool,
+    max_qname_len: usize,
+) -> usize {
+    let limit = max_qname_len.min(MAX_QNAME_LEN);
     let dom_len = base_domain.trim_matches('.').len();
     // Reserve 1 byte for separating dot between payload labels and base_domain.
-    if dom_len + 2 >= MAX_QNAME_LEN {
+    if dom_len + 2 >= limit {
         return 0;
     }
-    let avail = MAX_QNAME_LEN - dom_len - 1;
+    let avail = limit - dom_len - 1;
     let max_chunk = if stealth { 22 } else { MAX_LABEL_LEN };
     // Each chunk of `max_chunk` chars consumes `max_chunk + 1` bytes with its trailing dot.
     let full_chunks = avail / (max_chunk + 1);
@@ -85,6 +92,11 @@ pub fn max_upstream_payload(base_domain: &str, enc: LabelEncoding, stealth: bool
             ((bits / 8) as usize).saturating_sub(1)
         }
     }
+}
+
+/// Computes the maximum raw upstream bytes that fit under `base_domain` in a 253-char QNAME.
+pub fn max_upstream_payload(base_domain: &str, enc: LabelEncoding, stealth: bool) -> usize {
+    max_upstream_payload_with_qname(base_domain, enc, stealth, MAX_QNAME_LEN)
 }
 
 const B32_ALPHA: &[u8; 32] = b"abcdefghijklmnopqrstuvwxyz234567";
@@ -133,10 +145,7 @@ pub fn decode_base32(input: &str) -> Result<Vec<u8>> {
             out.push((buffer >> bits_left) as u8);
         }
     }
-    // Verify leftover padding bits are zero.
-    if bits_left > 0 && (buffer & ((1 << bits_left) - 1)) != 0 {
-        return Err(Error::InvalidEncoding("non-zero base32 trailing bits"));
-    }
+    // Drop any incomplete trailing padding bits gracefully (tolerates quirky recursive forwarders).
     Ok(out)
 }
 

@@ -30,8 +30,9 @@ fn print_help() {
              --carrier <auto|txt|null|svcb|https|cname|aaaa|a>\n\
              --enc <base36|base32>\n\
              --mode <speed|stealth>\n\
-             --pipeline <32>              Max concurrent DNS queries in flight\n\
-             --idle-poll-ms <300>         Idle keepalive poll interval\n\
+             --pipeline <48>              Max concurrent DNS queries in flight (1-128)\n\
+             --idle-poll-ms <500>         Idle long-poll keepalive interval\n\
+             --iran-safe                  Conservative mode (QNAME=101, ANS=512, stealth)\n\
              --tcp-dns                    Use RFC 1035 TCP/53 framing\n\
              --no-fec                     Disable adaptive Reed-Solomon FEC\n\
              --no-compress                Disable LZ4 compression\n\
@@ -84,10 +85,11 @@ async fn cmd_run(args: &[String]) -> Result<(), String> {
         mode: flag_val(args, "--mode").unwrap_or_default(),
         pipeline: flag_val(args, "--pipeline")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(32),
+            .unwrap_or(48),
         idle_poll_ms: flag_val(args, "--idle-poll-ms")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(300),
+            .unwrap_or(500),
+        iran_safe: has_flag(args, "--iran-safe"),
         enable_fec: !has_flag(args, "--no-fec"),
         enable_compression: !has_flag(args, "--no-compress"),
         tcp_dns: has_flag(args, "--tcp-dns"),
@@ -218,11 +220,12 @@ async fn cmd_probe(args: &[String]) -> Result<(), String> {
             if r.reachable {
                 let tag = if r.verified { "VER" } else { "PRB" };
                 println!(
-                    "  {tag}  {:21}  {:4}ms  best={:5}  udp={}B  carriers=[{}]  {}{}",
+                    "  {tag}  {:21}  {:4}ms  best={:5}  udp={}B  q={}  carriers=[{}]  {}{}",
                     r.resolver,
                     r.best_rtt_ms,
                     r.best_carrier.as_deref().unwrap_or("-"),
                     r.max_udp_payload,
+                    r.max_qname,
                     r.working_carriers.join(","),
                     if r.supports_fec { "FEC " } else { "" },
                     if r.supports_compress { "LZ4" } else { "" },

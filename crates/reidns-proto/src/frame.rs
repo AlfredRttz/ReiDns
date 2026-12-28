@@ -9,6 +9,9 @@ pub const PKT_PROBE: u8 = 5;
 
 pub const FLAG_COMPRESS: u8 = 0x01;
 pub const FLAG_FEC: u8 = 0x02;
+/// Negotiates v0.6 extended transport: 256-packet ARQ window, 256-bit `AckExt` SACK,
+/// indexed `AAAA`/`A` chunks (immune to RRset shuffling), and FIFO held-poll semantics.
+pub const FLAG_EXT_WINDOW: u8 = 0x04;
 
 pub const OUTER_DATA_HDR_LEN: usize = 9;
 pub const INNER_HDR_LEN: usize = 15;
@@ -22,6 +25,7 @@ const SUB_PING: u8 = 0x05;
 const SUB_PONG: u8 = 0x06;
 const SUB_FEC_PARITY: u8 = 0x07;
 const SUB_FEC_TAG: u8 = 0x08;
+const SUB_ACK_EXT: u8 = 0x09;
 
 #[inline]
 pub fn pack_meta(pkt_type: u8) -> u8 {
@@ -182,6 +186,10 @@ pub enum SubFrame {
         parity_idx: u8,
         data: Vec<u8>,
     },
+    /// Extended 192-bit SACK bitmap covering packets `64..255` behind `DataPlaintext.ack_seq`.
+    AckExt {
+        words: [u64; 3],
+    },
 }
 
 impl SubFrame {
@@ -202,6 +210,7 @@ impl SubFrame {
             SubFrame::Pong { .. } => 1 + 4 + 2,
             SubFrame::FecTag { .. } => 1 + 2 + 1,
             SubFrame::FecParity { data, .. } => 1 + 2 + 3 + 2 + data.len(),
+            SubFrame::AckExt { .. } => 1 + 24,
         }
     }
 
@@ -238,6 +247,12 @@ impl SubFrame {
                 out.extend_from_slice(&offset.to_be_bytes());
                 out.extend_from_slice(&(data.len() as u16).to_be_bytes());
                 out.extend_from_slice(data);
+            }
+            SubFrame::AckExt { words } => {
+                out.push(SUB_ACK_EXT);
+                for w in words {
+                    out.extend_from_slice(&w.to_be_bytes());
+                }
             }
             SubFrame::StreamFin {
                 stream_id,
@@ -443,6 +458,18 @@ pub fn decode_subframes(mut b: &[u8]) -> Result<Vec<SubFrame>> {
                     data: b[..len].to_vec(),
                 });
                 b = &b[len..];
+            }
+            SUB_ACK_EXT => {
+                if b.len() < 24 {
+                    return Err(Error::InvalidFrame("truncated ACK_EXT"));
+                }
+                let words = [
+                    u64::from_be_bytes(b[0..8].try_into().unwrap()),
+                    u64::from_be_bytes(b[8..16].try_into().unwrap()),
+                    u64::from_be_bytes(b[16..24].try_into().unwrap()),
+                ];
+                b = &b[24..];
+                out.push(SubFrame::AckExt { words });
             }
             _ => return Err(Error::InvalidFrame("unknown subframe type")),
         }

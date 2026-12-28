@@ -197,13 +197,13 @@ pub fn aead_open(
         .map_err(|_| Error::Crypto("decrypt/auth failed"))
 }
 
-/// 512-packet sliding anti-replay window rejecting duplicate or too-old sequence numbers.
-/// Wide window prevents spurious drops during multi-resolver striping across heterogeneous RTTs.
-/// Supports split `would_accept()` + `record()` so callers only mutate state AFTER AEAD verifies.
+/// 1024-packet sliding anti-replay window rejecting duplicate or too-old sequence numbers.
+/// Supports high-speed 256-packet windows with 4x reordering headroom across DNS threads.
+/// Split `would_accept()` + `record()` ensures state mutates ONLY after AEAD verifies.
 #[derive(Debug, Clone)]
 pub struct ReplayWindow {
     max_seq: u32,
-    words: [u64; 8],
+    words: [u64; 16],
     initialized: bool,
 }
 
@@ -211,14 +211,14 @@ impl Default for ReplayWindow {
     fn default() -> Self {
         Self {
             max_seq: 0,
-            words: [0u64; 8],
+            words: [0u64; 16],
             initialized: false,
         }
     }
 }
 
 impl ReplayWindow {
-    pub const WINDOW_BITS: u32 = 512;
+    pub const WINDOW_BITS: u32 = 1024;
 
     #[inline]
     pub fn would_accept(&self, seq: u32) -> bool {
@@ -244,19 +244,19 @@ impl ReplayWindow {
         if !self.initialized {
             self.initialized = true;
             self.max_seq = seq;
-            self.words = [0u64; 8];
+            self.words = [0u64; 16];
             self.words[0] = 1;
             return;
         }
         if seq > self.max_seq {
             let shift = seq - self.max_seq;
             if shift >= Self::WINDOW_BITS {
-                self.words = [0u64; 8];
+                self.words = [0u64; 16];
             } else {
                 let wshift = (shift / 64) as usize;
                 let bshift = shift % 64;
-                let mut next = [0u64; 8];
-                for i in wshift..8 {
+                let mut next = [0u64; 16];
+                for i in wshift..16 {
                     let mut v = self.words[i - wshift] << bshift;
                     if bshift > 0 && i > wshift {
                         v |= self.words[i - wshift - 1] >> (64 - bshift);
@@ -332,9 +332,9 @@ mod tests {
         assert!(w.check_and_record(1));
         assert!(!w.check_and_record(1));
         assert!(w.check_and_record(299));
-        // Advance beyond 512 window.
-        assert!(w.check_and_record(900));
+        // Advance beyond 1024 window.
+        assert!(w.check_and_record(1500));
         assert!(!w.check_and_record(300));
-        assert!(w.check_and_record(400));
+        assert!(w.check_and_record(600));
     }
 }

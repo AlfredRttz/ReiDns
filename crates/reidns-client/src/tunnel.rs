@@ -3,7 +3,7 @@ use crate::logs::LogBuffer;
 use crate::probe::{discover_live_resolvers_adaptive, DiscoveredResolver, AUTO_CARRIER_ORDER};
 use rand_core::{OsRng, RngCore};
 use reidns_proto::arq::{RecvTracker, SendTracker, StreamReassembler};
-use reidns_proto::codec::max_upstream_payload;
+use reidns_proto::codec::{max_upstream_payload, max_upstream_payload_with_qname};
 use reidns_proto::crypto::{
     aead_open, aead_seal, derive_session_keys, generate_x25519_keypair, parse_server_pubkey,
     verify_handshake, ReplayWindow, SessionKeys, AEAD_TAG_LEN,
@@ -11,11 +11,12 @@ use reidns_proto::crypto::{
 use reidns_proto::fec::FecDecoder;
 use reidns_proto::frame::{
     decode_subframes, encode_data_header, encode_subframes, lz4_max_pack_len, parse_data_header,
-    DataPlaintext, Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS, FLAG_FEC, INNER_HDR_LEN,
-    OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
+    DataPlaintext, Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS, FLAG_EXT_WINDOW,
+    FLAG_FEC, INNER_HDR_LEN, OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
 };
 use reidns_proto::wire::{
-    build_query, parse_data_response_detailed, Carrier, RespIssue, RCODE_REFUSED,
+    build_query, extract_query_qname, parse_data_response_verified, Carrier, RespIssue,
+    RCODE_REFUSED,
 };
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -29,13 +30,35 @@ use tokio::sync::{mpsc, Notify};
 
 pub type ProtectSocketFn = Arc<dyn Fn(i32) -> bool + Send + Sync>;
 
-/// Kept <= 60 so in-flight sequence numbers stay comfortably inside the 64-bit SACK bitmap
-/// (and far inside the 512-bit anti-replay window).
-const MAX_RWND_PKTS: u16 = 60;
+/// Window caps: 256 packets when server negotiates `FLAG_EXT_WINDOW`, else 60 for v0.4/v0.5 servers.
+const LEGACY_RWND_PKTS: u16 = 60;
+const EXT_RWND_PKTS: u16 = 256;
+/// Failover policy: active locked resolver is replaced ONLY after BOTH >= 6 timeout-only strikes
+/// AND >= 8 seconds with ZERO valid authenticated replies (or explicit user pin).
+const DEAD_FAIL_STRIKES: u32 = 6;
+const DEAD_WINDOW: Duration = Duration::from_secs(8);
+/// Number of warm FIFO long-polls kept parked on a v0.6+ server for instant 0.5-RTT YouTube bursts.
+const WARM_IDLE_POLLS: usize = 4;
+const PACER_BASE: Duration = Duration::from_millis(8);
+const PACER_MAX: Duration = Duration::from_millis(200);
 const STREAM_CHAN_CAP: usize = 256;
 const MAX_STREAM_PENDING_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ACTIVE_STREAMS: usize = 256;
-const UDP_DRAIN_BATCH: usize = 64;
+const UDP_DRAIN_BATCH: usize = 128;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResolverPoolEntry {
+    pub addr: String,
+    pub carrier: String,
+    pub rtt_ms: u32,
+    pub loss_pct: f32,
+    pub qname_cap: usize,
+    pub max_down: u16,
+    pub pacer_ms: u32,
+    pub locked: bool,
+    pub verified: bool,
+    pub failures: u32,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -81,6 +104,11 @@ pub struct TelemetrySnapshot {
     pub candidate_count: usize,
     pub standby_resolvers: usize,
     pub transport: String,
+    pub ext_window: bool,
+    pub qname_cap: usize,
+    pub pacer_ms: u32,
+    pub timeout_streak: u32,
+    pub pool_entries: Vec<ResolverPoolEntry>,
     pub last_error: String,
 }
 
@@ -135,6 +163,11 @@ struct StatusInner {
     candidate_count: usize,
     standby_resolvers: usize,
     transport: String,
+    ext_window: bool,
+    qname_cap: usize,
+    pacer_ms: u32,
+    timeout_streak: u32,
+    pool_entries: Vec<ResolverPoolEntry>,
     last_error: String,
     rate: RateTracker,
 }
@@ -175,6 +208,11 @@ impl TunnelStats {
                 candidate_count,
                 standby_resolvers: 0,
                 transport: "UDP".into(),
+                ext_window: false,
+                qname_cap: 101,
+                pacer_ms: 0,
+                timeout_streak: 0,
+                pool_entries: Vec::new(),
                 last_error: String::new(),
                 rate: RateTracker::default(),
             }),
@@ -244,6 +282,7 @@ impl TunnelStats {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_metrics(
         &self,
         rtt_ms: u32,
@@ -254,6 +293,11 @@ impl TunnelStats {
         active_pipeline: usize,
         verified: usize,
         standby: usize,
+        ext_window: bool,
+        qname_cap: usize,
+        pacer_ms: u32,
+        timeout_streak: u32,
+        pool_entries: Vec<ResolverPoolEntry>,
     ) {
         if let Ok(mut g) = self.inner.lock() {
             g.rtt_ms = rtt_ms;
@@ -264,6 +308,11 @@ impl TunnelStats {
             g.active_pipeline = active_pipeline;
             g.verified_resolvers = verified;
             g.standby_resolvers = standby;
+            g.ext_window = ext_window;
+            g.qname_cap = qname_cap;
+            g.pacer_ms = pacer_ms;
+            g.timeout_streak = timeout_streak;
+            g.pool_entries = pool_entries;
         }
     }
 
@@ -320,6 +369,11 @@ impl TunnelStats {
             candidate_count: g.candidate_count,
             standby_resolvers: g.standby_resolvers,
             transport: g.transport.clone(),
+            ext_window: g.ext_window,
+            qname_cap: g.qname_cap,
+            pacer_ms: g.pacer_ms,
+            timeout_streak: g.timeout_streak,
+            pool_entries: g.pool_entries.clone(),
             last_error: g.last_error.clone(),
         }
     }
@@ -599,166 +653,247 @@ impl ClientStream {
 
 struct ResolverSlot {
     addr: SocketAddr,
-    /// Each resolver independently uses its own best working carrier (managed automatically!).
     carrier_hint: Option<Carrier>,
     carrier_cycle_idx: usize,
     max_down_hint: u16,
+    /// Largest QNAME length currently allowed on this resolver (`101..=253`).
+    qname_cap: usize,
+    long_timeouts: u32,
+    short_ok_since_long_fail: u32,
+    last_cap_probe_at: Instant,
     /// EDNS0 UDP size that works on this resolver (`0` = omit OPT RR).
     edns_hint: u16,
     stealth_needed: bool,
     use_tcp: bool,
     verified: bool,
     consecutive_fails: u32,
+    /// First moment of the current uninterrupted timeout/error streak (CottenDNS timeout-only window).
+    timeout_only_since: Option<Instant>,
     cooldown_until: Option<Instant>,
-    last_cooldown_log: Option<Instant>,
     last_timeout_epoch: Option<Instant>,
+    /// Self-gating adaptive pacer (0 = unthrottled full speed; grows 8->200ms ONLY on overload).
+    pacer_interval: Duration,
+    paced_until: Option<Instant>,
     rtt_ewma_ms: f32,
-    min_rtt_ms: f32,
-    min_rtt_at: Instant,
     loss_ewma: f32,
-    /// Per-resolver slow-start + AIMD congestion window (starts gentle at 4, scales up to 24!).
-    cwnd: f32,
-    ssthresh: f32,
     inflight: usize,
-    ok_since_grow: u32,
     ok_total: u64,
 }
 
 impl ResolverSlot {
-    fn new(addr: SocketAddr) -> Self {
+    fn new(addr: SocketAddr, safe_qname: usize) -> Self {
         Self {
             addr,
             carrier_hint: None,
             carrier_cycle_idx: 0,
             max_down_hint: 1232,
+            qname_cap: safe_qname.clamp(101, 253),
+            long_timeouts: 0,
+            short_ok_since_long_fail: 0,
+            last_cap_probe_at: Instant::now(),
             edns_hint: 1232,
             stealth_needed: false,
             use_tcp: false,
             verified: false,
             consecutive_fails: 0,
+            timeout_only_since: None,
             cooldown_until: None,
-            last_cooldown_log: None,
             last_timeout_epoch: None,
+            pacer_interval: Duration::ZERO,
+            paced_until: None,
             rtt_ewma_ms: 260.0,
-            min_rtt_ms: 260.0,
-            min_rtt_at: Instant::now(),
             loss_ewma: 0.0,
-            cwnd: 4.0,
-            ssthresh: 12.0,
             inflight: 0,
-            ok_since_grow: 0,
             ok_total: 0,
         }
     }
 
     fn effective_score(&self) -> f32 {
-        // Penalize lossy resolvers strongly so traffic concentrates on rock-solid fast paths.
         self.rtt_ewma_ms * (1.0 + self.loss_ewma * 6.0)
     }
 
     fn is_healthy(&self, now: Instant) -> bool {
         self.cooldown_until.map(|t| t <= now).unwrap_or(true)
     }
-}
 
-/// Unified Sticky-Primary + Adaptive Multi-AIMD resolver pool:
-/// - Keeps a stable, fast **sticky primary** resolver with hysteresis (no needless flip-flopping).
-/// - Seamlessly spills excess demand into additional fast, verified resolvers up to each slot's
-///   AIMD `cwnd` headroom for maximum download throughput.
-/// - Automatically rotates carriers and steps down EDNS/max_down per resolver on ISP throttling.
-struct ResolverPool {
-    slots: Vec<ResolverSlot>,
-    sticky_addr: Option<SocketAddr>,
-    cursor: usize,
-}
+    fn is_paced(&self, now: Instant) -> bool {
+        self.paced_until.map(|t| now < t).unwrap_or(false)
+    }
 
-impl ResolverPool {
-    fn new(addrs: &[SocketAddr]) -> Self {
-        Self {
-            slots: addrs.iter().copied().map(ResolverSlot::new).collect(),
-            sticky_addr: None,
-            cursor: 0,
+    fn pacer_throttle(&mut self, now: Instant) {
+        self.pacer_interval = if self.pacer_interval.is_zero() {
+            PACER_BASE
+        } else {
+            (self.pacer_interval * 2).min(PACER_MAX)
+        };
+        self.paced_until = Some(now + self.pacer_interval);
+    }
+
+    fn pacer_recover(&mut self) {
+        if self.pacer_interval.is_zero() {
+            return;
+        }
+        let next = self.pacer_interval / 2;
+        if next < PACER_BASE {
+            self.pacer_interval = Duration::ZERO;
+            self.paced_until = None;
+        } else {
+            self.pacer_interval = next;
         }
     }
 
-    fn sticky_idx(&self) -> Option<usize> {
-        let target = self.sticky_addr?;
+    fn is_confirmed_dead(&self, now: Instant) -> bool {
+        if self.consecutive_fails < DEAD_FAIL_STRIKES {
+            return false;
+        }
+        self.timeout_only_since
+            .map(|t| now.saturating_duration_since(t) >= DEAD_WINDOW)
+            .unwrap_or(false)
+    }
+
+    fn dead_age(&self, now: Instant) -> Duration {
+        self.timeout_only_since
+            .map(|t| now.saturating_duration_since(t))
+            .unwrap_or(Duration::ZERO)
+    }
+}
+
+/// Locked-Primary resolver pool with CottenDNS-style self-gating pacer and confirmed-dead-only failover:
+/// - **NEVER** switches away from the active locked resolver just because another IP has lower ping.
+/// - **NEVER** spills traffic across random resolvers mid-stream (eliminates reorder storms!).
+/// - Keeps verified standby backups warm in memory and **ONLY** rotates away from the locked primary
+///   when it accumulates >= 6 timeout-only strikes AND >= 8s of ZERO valid authenticated replies
+///   (or when the user manually locks a different resolver from the app).
+struct ResolverPool {
+    slots: Vec<ResolverSlot>,
+    locked_addr: Option<SocketAddr>,
+    default_safe_qname: usize,
+    max_qname_limit: usize,
+    iran_safe: bool,
+}
+
+impl ResolverPool {
+    fn new(addrs: &[SocketAddr], safe_qname: usize, max_qname: usize, iran_safe: bool) -> Self {
+        Self {
+            slots: addrs
+                .iter()
+                .copied()
+                .map(|a| ResolverSlot::new(a, safe_qname))
+                .collect(),
+            locked_addr: None,
+            default_safe_qname: safe_qname.clamp(101, 253),
+            max_qname_limit: max_qname.clamp(101, 253),
+            iran_safe,
+        }
+    }
+
+    fn locked_idx(&self) -> Option<usize> {
+        let target = self.locked_addr?;
         self.slots.iter().position(|s| s.addr == target)
+    }
+
+    fn lock_to(&mut self, addr: SocketAddr) -> Option<usize> {
+        let idx = self.slots.iter().position(|s| s.addr == addr)?;
+        self.locked_addr = Some(addr);
+        let s = &mut self.slots[idx];
+        s.cooldown_until = None;
+        s.consecutive_fails = 0;
+        s.timeout_only_since = None;
+        s.pacer_interval = Duration::ZERO;
+        s.paced_until = None;
+        Some(idx)
     }
 
     fn apply_discovered(&mut self, found: &[DiscoveredResolver]) -> usize {
         let mut added = 0usize;
         let now = Instant::now();
         for d in found {
+            let eff_qname = if self.iran_safe {
+                101
+            } else {
+                d.max_qname.clamp(101, self.max_qname_limit)
+            };
+            let eff_down = if self.iran_safe && !d.use_tcp {
+                512
+            } else {
+                d.max_udp_payload.clamp(512, if d.use_tcp { 4096 } else { 1232 })
+            };
             if let Some(s) = self.slots.iter_mut().find(|x| x.addr == d.addr) {
                 if !s.verified {
                     added += 1;
+                }
+                // Never clobber the active locked resolver's working carrier/budget while it's live!
+                if self.locked_addr == Some(d.addr) && s.ok_total > 0 && s.consecutive_fails == 0 {
+                    s.verified = true;
+                    continue;
                 }
                 s.carrier_hint = Some(d.carrier);
                 s.carrier_cycle_idx = AUTO_CARRIER_ORDER
                     .iter()
                     .position(|&c| c == d.carrier)
                     .unwrap_or(0);
-                s.max_down_hint = d.max_udp_payload.clamp(512, if d.use_tcp { 4096 } else { 1232 });
+                s.max_down_hint = eff_down;
+                s.qname_cap = eff_qname;
                 s.edns_hint = d.edns_used;
                 s.stealth_needed = d.stealth_needed;
                 s.use_tcp = d.use_tcp;
                 s.verified = d.verified;
                 s.consecutive_fails = 0;
+                s.timeout_only_since = None;
                 s.cooldown_until = None;
                 let rtt = d.rtt_ms.max(10) as f32;
                 if s.ok_total == 0 {
                     s.rtt_ewma_ms = rtt;
-                    s.min_rtt_ms = rtt;
-                    s.min_rtt_at = now;
                 } else {
                     s.rtt_ewma_ms = s.rtt_ewma_ms * 0.6 + rtt * 0.4;
                 }
-                s.cwnd = s.cwnd.max(4.0);
-                s.ssthresh = s.ssthresh.max(12.0);
+                s.last_cap_probe_at = now;
             } else {
                 added += 1;
-                let mut s = ResolverSlot::new(d.addr);
+                let mut s = ResolverSlot::new(d.addr, self.default_safe_qname);
                 s.carrier_hint = Some(d.carrier);
                 s.carrier_cycle_idx = AUTO_CARRIER_ORDER
                     .iter()
                     .position(|&c| c == d.carrier)
                     .unwrap_or(0);
-                s.max_down_hint = d.max_udp_payload.clamp(512, if d.use_tcp { 4096 } else { 1232 });
+                s.max_down_hint = eff_down;
+                s.qname_cap = eff_qname;
                 s.edns_hint = d.edns_used;
                 s.stealth_needed = d.stealth_needed;
                 s.use_tcp = d.use_tcp;
                 s.verified = d.verified;
-                let rtt = d.rtt_ms.max(10) as f32;
-                s.rtt_ewma_ms = rtt;
-                s.min_rtt_ms = rtt;
-                s.min_rtt_at = now;
+                s.rtt_ewma_ms = d.rtt_ms.max(10) as f32;
+                s.last_cap_probe_at = now;
                 self.slots.push(s);
             }
         }
         self.slots.sort_by(|a, b| {
-            (!a.verified)
-                .cmp(&(!b.verified))
+            let a_lock = self.locked_addr == Some(a.addr);
+            let b_lock = self.locked_addr == Some(b.addr);
+            (!a_lock)
+                .cmp(&(!b_lock))
+                .then_with(|| (!a.verified).cmp(&(!b.verified)))
                 .then_with(|| a.use_tcp.cmp(&b.use_tcp))
                 .then_with(|| a.effective_score().total_cmp(&b.effective_score()))
         });
-        if self.sticky_addr.is_none() {
-            self.sticky_addr = self.slots.iter().find(|s| s.verified).map(|s| s.addr);
+        if self.locked_addr.is_none() {
+            self.locked_addr = self.slots.iter().find(|s| s.verified).map(|s| s.addr);
         }
-        self.cursor = 0;
         added
     }
 
     fn reset_cooldowns(&mut self) {
         for s in &mut self.slots {
             s.consecutive_fails = 0;
+            s.timeout_only_since = None;
             s.cooldown_until = None;
             s.last_timeout_epoch = None;
             s.loss_ewma = 0.0;
-            s.cwnd = 4.0;
-            s.ssthresh = 12.0;
+            s.pacer_interval = Duration::ZERO;
+            s.paced_until = None;
             s.inflight = 0;
-            s.ok_since_grow = 0;
+            s.long_timeouts = 0;
+            s.short_ok_since_long_fail = 0;
         }
     }
 
@@ -774,190 +909,108 @@ impl ResolverPool {
         }
     }
 
-    /// Maintains sticky primary resolver affinity with hysteresis:
-    /// stays anchored on a healthy, fast, stable resolver; switches only if it degrades
-    /// or a proven challenger (`ok_total >= 5`, `loss < 5%`) beats it by >= 25%.
-    fn refresh_sticky(&mut self, now: Instant) -> Option<usize> {
-        let cur_idx = self.sticky_idx();
-        let cur_ok = cur_idx.and_then(|i| {
-            let s = &self.slots[i];
-            (s.verified && s.is_healthy(now) && s.consecutive_fails == 0 && s.loss_ewma < 0.08)
-                .then_some(i)
-        });
+    /// Always returns the **locked primary** resolver. Never changes resolvers opportunistically!
+    fn pick_locked(&mut self, default_carrier: Carrier) -> (usize, SocketAddr, Carrier) {
+        if let Some(li) = self.locked_idx() {
+            let s = &self.slots[li];
+            return (li, s.addr, s.carrier_hint.unwrap_or(default_carrier));
+        }
+        let fallback_idx = self
+            .slots
+            .iter()
+            .position(|s| s.verified)
+            .unwrap_or(0);
+        let s = &self.slots[fallback_idx];
+        self.locked_addr = Some(s.addr);
+        (fallback_idx, s.addr, s.carrier_hint.unwrap_or(default_carrier))
+    }
 
-        let challenger = self
+    /// Checks whether the locked primary is **confirmed dead** (`>= 6` strikes AND `>= 8s`
+    /// with zero valid authenticated replies). If so, switches to the best verified healthy standby
+    /// and returns `Some((old_addr, new_addr, dead_secs, strikes))`.
+    fn maybe_failover_if_dead(
+        &mut self,
+        now: Instant,
+    ) -> Option<(SocketAddr, SocketAddr, u64, u32)> {
+        let li = self.locked_idx()?;
+        if !self.slots[li].is_confirmed_dead(now) {
+            return None;
+        }
+        let old_addr = self.slots[li].addr;
+        let dead_secs = self.slots[li].dead_age(now).as_secs();
+        let strikes = self.slots[li].consecutive_fails;
+        let old_tcp = self.slots[li].use_tcp;
+
+        let next_idx = self
             .slots
             .iter()
             .enumerate()
-            .filter(|(_, s)| s.verified && s.is_healthy(now))
+            .filter(|(i, s)| *i != li && s.verified && s.use_tcp == old_tcp && s.is_healthy(now))
             .min_by(|(_, a), (_, b)| a.effective_score().total_cmp(&b.effective_score()))
-            .map(|(i, _)| i);
+            .map(|(i, _)| i)?;
 
-        match (cur_ok, challenger) {
-            (Some(ci), Some(ch)) if ci != ch => {
-                let cs = &self.slots[ci];
-                let chs = &self.slots[ch];
-                let clearly_better = chs.ok_total >= 5
-                    && chs.loss_ewma < 0.05
-                    && chs.effective_score() + 25.0 < cs.effective_score() * 0.75;
-                if clearly_better {
-                    self.sticky_addr = Some(chs.addr);
-                    Some(ch)
-                } else {
-                    Some(ci)
-                }
-            }
-            (Some(ci), _) => Some(ci),
-            (None, Some(ch)) => {
-                self.sticky_addr = Some(self.slots[ch].addr);
-                Some(ch)
-            }
-            (None, None) => None,
-        }
-    }
+        // Cool down the confirmed-dead resolver for 30s before retrying it as a standby.
+        self.slots[li].cooldown_until = Some(now + Duration::from_secs(30));
+        self.slots[li].consecutive_fails = 0;
+        self.slots[li].timeout_only_since = None;
 
-    /// Selects the next resolver:
-    /// 1) Prefer the **sticky primary** resolver whenever it has spare `cwnd` headroom.
-    /// 2) When demand exceeds the sticky resolver's `cwnd`, spill into other healthy verified
-    ///    resolvers with spare `cwnd` headroom ordered by `(rtt * (1 + 6*loss))`.
-    /// 3) Only if all healthy verified resolvers are saturated, pick the lowest load ratio.
-    fn pick_with_carrier(&mut self, now: Instant, default_carrier: Carrier) -> (usize, SocketAddr, Carrier) {
-        let n = self.slots.len();
-        if n == 1 {
-            let c = self.slots[0].carrier_hint.unwrap_or(default_carrier);
-            return (0, self.slots[0].addr, c);
-        }
-
-        let any_verified_healthy = self.slots.iter().any(|s| s.verified && s.is_healthy(now));
-        let verified_total = self.slots.iter().filter(|s| s.verified).count();
-        let sticky_opt = self.refresh_sticky(now);
-
-        // Step 1: anchor light/normal traffic strictly on the sticky primary while it has headroom.
-        if let Some(si) = sticky_opt {
-            let s = &self.slots[si];
-            let cap = s.cwnd.floor().max(2.0) as usize;
-            if s.inflight < cap {
-                return (si, s.addr, s.carrier_hint.unwrap_or(default_carrier));
-            }
-        }
-
-        let eligible = |s: &ResolverSlot| -> bool {
-            s.is_healthy(now) && (!any_verified_healthy || s.verified)
-        };
-
-        // Step 2: spill cleanly to the best eligible resolver with strict spare `cwnd` headroom.
-        let mut best_headroom: Option<(usize, f32)> = None;
-        for (idx, s) in self.slots.iter().enumerate() {
-            if !eligible(s) {
-                continue;
-            }
-            let cap = s.cwnd.floor().max(2.0) as usize;
-            if s.inflight >= cap {
-                continue;
-            }
-            let load_ratio = (s.inflight as f32) / (cap as f32);
-            let rr = ((idx + n - (self.cursor % n)) % n) as f32 * 0.05;
-            let score = s.effective_score() + load_ratio * 25.0 + rr;
-            if best_headroom.map(|(_, b)| score < b).unwrap_or(true) {
-                best_headroom = Some((idx, score));
-            }
-        }
-        if let Some((idx, _)) = best_headroom {
-            self.cursor = (idx + 1) % n;
-            let s = &self.slots[idx];
-            return (idx, s.addr, s.carrier_hint.unwrap_or(default_carrier));
-        }
-
-        // Step 3: all eligible resolvers at `cwnd` — pick lowest normalized load ratio * RTT.
-        let mut best_sat: Option<(usize, f32)> = None;
-        for (idx, s) in self.slots.iter().enumerate() {
-            if !eligible(s) {
-                continue;
-            }
-            let ratio = ((s.inflight as f32) + 1.0) / s.cwnd.max(2.0);
-            let score = s.effective_score() * ratio;
-            if best_sat.map(|(_, b)| score < b).unwrap_or(true) {
-                best_sat = Some((idx, score));
-            }
-        }
-        if let Some((idx, _)) = best_sat {
-            self.cursor = (idx + 1) % n;
-            let s = &self.slots[idx];
-            return (idx, s.addr, s.carrier_hint.unwrap_or(default_carrier));
-        }
-
-        // Everything in cooldown: pick verified soonest-expiring slot so we never deadlock.
-        let (best_idx, _) = self
-            .slots
-            .iter()
-            .enumerate()
-            .min_by_key(|(_, s)| {
-                (
-                    verified_total > 0 && !s.verified,
-                    s.cooldown_until.unwrap_or(now),
-                )
-            })
-            .unwrap();
-        self.cursor = (best_idx + 1) % n;
-        let s = &self.slots[best_idx];
-        (best_idx, s.addr, s.carrier_hint.unwrap_or(default_carrier))
-    }
-
-    fn effective_total_cwnd(&self, now: Instant, max_pipe: usize) -> usize {
-        let verified_sum: f32 = self
-            .slots
-            .iter()
-            .filter(|s| s.verified && s.is_healthy(now))
-            .map(|s| s.cwnd.max(2.0))
-            .sum();
-        if verified_sum > 0.0 {
-            (verified_sum.round() as usize).clamp(4, max_pipe)
-        } else {
-            max_pipe.clamp(4, 16)
-        }
+        let new_addr = self.slots[next_idx].addr;
+        self.locked_addr = Some(new_addr);
+        self.slots[next_idx].pacer_interval = Duration::ZERO;
+        self.slots[next_idx].paced_until = None;
+        Some((old_addr, new_addr, dead_secs, strikes))
     }
 
     fn record_rtt(&mut self, idx: usize, rtt: Duration) {
-        let now = Instant::now();
         if let Some(s) = self.slots.get_mut(idx) {
             let ms = rtt.as_millis().clamp(1, 5000) as f32;
             if s.ok_total <= 1 {
                 s.rtt_ewma_ms = ms;
-                s.min_rtt_ms = ms;
-                s.min_rtt_at = now;
             } else {
                 s.rtt_ewma_ms = s.rtt_ewma_ms * 0.80 + ms * 0.20;
-                if ms < s.min_rtt_ms || now.duration_since(s.min_rtt_at) > Duration::from_secs(60) {
-                    s.min_rtt_ms = ms;
-                    s.min_rtt_at = now;
-                }
             }
         }
     }
 
-    fn mark_ok(&mut self, idx: usize) {
+    /// Valid authenticated reply (including late replies from `late_qids`!):
+    /// retracts timeout window, clears failure streak, and halves pacer interval back toward 0ms!
+    fn mark_ok(&mut self, idx: usize, qname_len: usize, now: Instant) {
+        let max_q = self.max_qname_limit;
+        let iran_safe = self.iran_safe;
         if let Some(s) = self.slots.get_mut(idx) {
             s.consecutive_fails = 0;
+            s.timeout_only_since = None;
             s.cooldown_until = None;
             s.last_timeout_epoch = None;
             s.loss_ewma *= 0.90;
             s.ok_total = s.ok_total.saturating_add(1);
-            // Fast slow-start up to ssthresh, then gentle AIMD up to 24 per resolver.
-            if s.cwnd < s.ssthresh {
-                s.cwnd = (s.cwnd + 0.5).min(s.ssthresh);
-            } else {
-                s.ok_since_grow = s.ok_since_grow.saturating_add(1);
-                let step_need = s.cwnd.ceil().max(2.0) as u32;
-                if s.ok_since_grow >= step_need {
-                    s.ok_since_grow = 0;
-                    s.cwnd = (s.cwnd + 1.0).min(24.0);
+            s.pacer_recover();
+            if qname_len <= 105 && s.long_timeouts > 0 {
+                s.short_ok_since_long_fail = s.short_ok_since_long_fail.saturating_add(1);
+                // Short-name canary succeeded while long names timed out -> step down QNAME cap!
+                if s.short_ok_since_long_fail >= 2 && s.long_timeouts >= 2 && s.qname_cap > 101 {
+                    s.qname_cap = step_down_qname(s.qname_cap);
+                    s.long_timeouts = 0;
+                    s.short_ok_since_long_fail = 0;
+                    s.last_cap_probe_at = now;
                 }
+            } else if qname_len > 120 {
+                s.long_timeouts = 0;
+                s.short_ok_since_long_fail = 0;
+            }
+            // Gently recover QNAME cap upward after 60s of clean low-loss operation (when not Iran-safe locked).
+            if !iran_safe
+                && s.qname_cap < max_q
+                && s.loss_ewma < 0.03
+                && now.duration_since(s.last_cap_probe_at) >= Duration::from_secs(60)
+            {
+                s.qname_cap = step_up_qname(s.qname_cap, max_q);
+                s.last_cap_probe_at = now;
             }
         }
     }
 
-    /// Steps down `max_down_hint` / `edns_hint` for ONE truncating resolver (without dragging down
-    /// the rest of the healthy pool). Returns `Some(new_max)` if stepped down, else `None`.
+    /// Steps down `max_down_hint` / `edns_hint` for ONE truncating resolver.
     fn step_down_resolver_udp(&mut self, idx: usize) -> Option<u16> {
         let s = self.slots.get_mut(idx)?;
         if s.use_tcp {
@@ -973,70 +1026,70 @@ impl ResolverPool {
         Some(next)
     }
 
-    /// Debounced multiplicative decrease (`0.70`), automatic carrier rotation on ISP throttling,
-    /// and exponential cooldown (`4s -> 12s -> 35s -> 90s`).
-    /// Returns `(should_log_cooldown, rotated_carrier_opt)`.
+    /// Records a timeout/RCODE event on `idx`, feeding the self-gating pacer and timeout-only window.
+    /// Does NOT switch the locked resolver! Returns `rotated_carrier_opt` if carrier rotated at strike 4.
     fn mark_fail(
         &mut self,
         idx: usize,
+        qname_len: usize,
         now: Instant,
         auto_carrier_allowed: bool,
-    ) -> (bool, Option<Carrier>) {
-        let healthy_others = self
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(i, s)| *i != idx && s.verified && s.is_healthy(now))
-            .count();
+    ) -> Option<Carrier> {
         let Some(s) = self.slots.get_mut(idx) else {
-            return (false, None);
+            return None;
         };
-        s.cwnd = (s.cwnd * 0.70).max(2.0);
-        s.ssthresh = s.cwnd.max(4.0);
-        s.ok_since_grow = 0;
+        s.pacer_throttle(now);
         s.loss_ewma = (s.loss_ewma * 0.85 + 0.15).min(0.8);
+        if qname_len > 120 {
+            s.long_timeouts = s.long_timeouts.saturating_add(1);
+        }
 
-        // Debounce burst timeouts: at most one strike per 1.2s per resolver.
+        // Start timeout-only window at first uninterrupted failure.
+        if s.timeout_only_since.is_none() {
+            s.timeout_only_since = Some(now);
+        }
+
+        // Debounce burst timeouts: at most one strike per 1.0s per resolver.
         if let Some(prev) = s.last_timeout_epoch {
-            if now.duration_since(prev) < Duration::from_millis(1200) {
-                return (false, None);
+            if now.duration_since(prev) < Duration::from_millis(1000) {
+                return None;
             }
         }
         s.last_timeout_epoch = Some(now);
         s.consecutive_fails = s.consecutive_fails.saturating_add(1);
 
-        // Rotate carrier once at strike #2 if an operator began rate-limiting the current QTYPE.
-        let mut rotated = None;
-        if auto_carrier_allowed && !s.use_tcp && s.consecutive_fails == 2 {
+        // Before giving up on the locked resolver, try one alternate carrier at strike #4.
+        if auto_carrier_allowed && !s.use_tcp && s.consecutive_fails == 4 {
             let next_idx = (s.carrier_cycle_idx + 1) % AUTO_CARRIER_ORDER.len();
             s.carrier_cycle_idx = next_idx;
             let next_c = AUTO_CARRIER_ORDER[next_idx];
             s.carrier_hint = Some(next_c);
-            rotated = Some(next_c);
+            return Some(next_c);
         }
+        None
+    }
 
-        if s.consecutive_fails >= 3 {
-            let secs = if healthy_others == 0 {
-                2
-            } else {
-                match s.consecutive_fails {
-                    3 => 4,
-                    4 => 12,
-                    5 => 35,
-                    _ => 90,
-                }
-            };
-            s.cooldown_until = Some(now + Duration::from_secs(secs));
-            let should_log = s
-                .last_cooldown_log
-                .map(|t| now.duration_since(t) >= Duration::from_secs(5))
-                .unwrap_or(true);
-            if should_log {
-                s.last_cooldown_log = Some(now);
-                return (true, rotated);
-            }
-        }
-        (false, rotated)
+    fn snapshot_entries(&self, default_carrier: Carrier) -> Vec<ResolverPoolEntry> {
+        let mut out: Vec<ResolverPoolEntry> = self
+            .slots
+            .iter()
+            .filter(|s| s.verified || self.locked_addr == Some(s.addr))
+            .take(12)
+            .map(|s| ResolverPoolEntry {
+                addr: s.addr.to_string(),
+                carrier: s.carrier_hint.unwrap_or(default_carrier).as_str().to_ascii_uppercase(),
+                rtt_ms: s.rtt_ewma_ms.round().max(0.0) as u32,
+                loss_pct: (s.loss_ewma * 100.0).clamp(0.0, 100.0),
+                qname_cap: s.qname_cap,
+                max_down: s.max_down_hint,
+                pacer_ms: s.pacer_interval.as_millis() as u32,
+                locked: self.locked_addr == Some(s.addr),
+                verified: s.verified,
+                failures: s.consecutive_fails,
+            })
+            .collect();
+        out.sort_by_key(|e| (!e.locked, !e.verified, e.rtt_ms));
+        out
     }
 
     fn verified_count(&self) -> usize {
@@ -1054,11 +1107,14 @@ impl ResolverPool {
         self.slots.iter().filter(|s| s.is_healthy(now)).count()
     }
 
-    fn ordered_handshake_candidates(&self) -> Vec<(usize, SocketAddr, Option<Carrier>, u16, u16, bool, bool)> {
+    fn ordered_handshake_candidates(&self) -> Vec<(usize, SocketAddr, Option<Carrier>, u16, u16, bool, bool, usize)> {
         let mut out: Vec<(usize, &ResolverSlot)> = self.slots.iter().enumerate().collect();
         out.sort_by(|(_, a), (_, b)| {
-            (!a.verified)
-                .cmp(&(!b.verified))
+            let a_lock = self.locked_addr == Some(a.addr);
+            let b_lock = self.locked_addr == Some(b.addr);
+            (!a_lock)
+                .cmp(&(!b_lock))
+                .then_with(|| (!a.verified).cmp(&(!b.verified)))
                 .then_with(|| a.use_tcp.cmp(&b.use_tcp))
                 .then_with(|| a.effective_score().total_cmp(&b.effective_score()))
         });
@@ -1073,12 +1129,16 @@ impl ResolverPool {
                     s.edns_hint,
                     s.stealth_needed,
                     s.use_tcp,
+                    s.qname_cap,
                 )
             })
             .collect()
     }
 
     fn pick_any(&self, now: Instant) -> SocketAddr {
+        if let Some(li) = self.locked_idx() {
+            return self.slots[li].addr;
+        }
         self.slots
             .iter()
             .filter(|s| s.is_healthy(now))
@@ -1093,6 +1153,27 @@ impl ResolverPool {
     }
 }
 
+fn step_down_qname(cur: usize) -> usize {
+    if cur > 180 {
+        180
+    } else if cur > 140 {
+        140
+    } else {
+        101
+    }
+}
+
+fn step_up_qname(cur: usize, max_q: usize) -> usize {
+    let next = if cur < 140 {
+        140
+    } else if cur < 180 {
+        180
+    } else {
+        253
+    };
+    next.min(max_q)
+}
+
 /// Shared handle to open multiplexed streams and inspect live telemetry.
 #[derive(Clone)]
 pub struct TunnelClient {
@@ -1104,6 +1185,7 @@ pub struct TunnelClient {
     stop_flag: Arc<AtomicBool>,
     net_reset_flag: Arc<AtomicBool>,
     system_dns: Arc<Mutex<Vec<SocketAddr>>>,
+    pin_request: Arc<Mutex<Option<SocketAddr>>>,
 }
 
 impl TunnelClient {
@@ -1164,6 +1246,14 @@ impl TunnelClient {
         if let Ok(mut g) = self.system_dns.lock() {
             *g = list;
         }
+    }
+
+    /// Manually locks the active tunnel to a specific standby resolver in the pool.
+    pub fn pin_resolver(&self, addr: SocketAddr) {
+        if let Ok(mut g) = self.pin_request.lock() {
+            *g = Some(addr);
+        }
+        self.tx_notify.notify_waiters();
     }
 
     /// Performs an end-to-end health check through the active tunnel (DNS + HTTP 204).
@@ -1314,6 +1404,7 @@ pub fn spawn_tunnel(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let net_reset_flag = Arc::new(AtomicBool::new(false));
     let system_dns = Arc::new(Mutex::new(profile.system_dns.clone()));
+    let pin_request = Arc::new(Mutex::new(None));
     let client = TunnelClient {
         cmd_tx,
         tx_notify: Arc::clone(&tx_notify),
@@ -1323,6 +1414,7 @@ pub fn spawn_tunnel(
         stop_flag: Arc::clone(&stop_flag),
         net_reset_flag: Arc::clone(&net_reset_flag),
         system_dns: Arc::clone(&system_dns),
+        pin_request: Arc::clone(&pin_request),
     };
 
     let task = tokio::spawn(run_engine_loop(
@@ -1334,6 +1426,7 @@ pub fn spawn_tunnel(
         stop_flag,
         net_reset_flag,
         system_dns,
+        pin_request,
         protect,
     ));
     TunnelHandle { client, task }
@@ -1491,21 +1584,28 @@ async fn select_carrier(
     let domain = &profile.uri.domains[0];
     let target_live = 8usize;
 
-    // Build Wave 1 list: current operator's system DNS FIRST, then active/configured resolvers.
-    let mut wave1: Vec<SocketAddr> = Vec::with_capacity(system_dns.len() + profile.resolvers.len());
-    for &sa in system_dns.iter().chain(profile.resolvers.iter()) {
+    // Build Wave 1 list: cached last-known-good FIRST, then current operator DNS, then active resolvers.
+    let mut wave1: Vec<SocketAddr> =
+        Vec::with_capacity(profile.cached_resolvers.len() + system_dns.len() + profile.resolvers.len());
+    for &sa in profile
+        .cached_resolvers
+        .iter()
+        .chain(system_dns.iter())
+        .chain(profile.resolvers.iter())
+    {
         if !wave1.contains(&sa) {
             wave1.push(sa);
         }
     }
 
-    // Wave 1: probe operator DNS + active resolvers first (instant reconnect on healthy networks).
+    // Wave 1: probe cached + operator DNS + active resolvers first (instant reconnect!).
     if !force_full_scan {
         logs.info(
             "probe",
             format!(
-                "verifying {} priority resolver(s) ({} operator DNS, tcp={})...",
+                "verifying {} priority resolver(s) ({} cached, {} operator DNS, tcp={})...",
                 wave1.len(),
+                profile.cached_resolvers.len(),
                 system_dns.len(),
                 profile.tcp_dns
             ),
@@ -1520,7 +1620,7 @@ async fn select_carrier(
             profile.edns_udp_size,
             profile.tcp_dns,
             target_live,
-            Duration::from_millis(1000),
+            Duration::from_millis(1400),
             protect.clone(),
             stop_flag,
         )
@@ -1543,10 +1643,11 @@ async fn select_carrier(
             logs.info(
                 "probe",
                 format!(
-                    "verified {v} live resolver(s); sticky={} carrier={} rtt={}ms max_udp={}B edns={}B via={tlabel}",
+                    "verified {v} live resolver(s); locked={} carrier={} rtt={}ms qname={} ans={}B edns={}B via={tlabel}",
                     top.addr,
                     top.carrier.as_str(),
                     top.rtt_ms,
+                    top.max_qname,
                     top.max_udp_payload,
                     top.edns_used
                 ),
@@ -1581,7 +1682,7 @@ async fn select_carrier(
                 profile.edns_udp_size,
                 profile.tcp_dns,
                 target_live,
-                Duration::from_millis(1100),
+                Duration::from_millis(1500),
                 protect.clone(),
                 stop_flag,
             )
@@ -1641,6 +1742,8 @@ struct ActiveSession {
     stealth: bool,
     allow_compress: bool,
     allow_fec: bool,
+    ext_window: bool,
+    max_rwnd: u16,
     max_up: usize,
     max_up_body: usize,
     effective_max_down: u16,
@@ -1676,7 +1779,7 @@ async fn perform_handshake(
     stats.set_state(EngineState::Handshaking);
     let server_pub =
         parse_server_pubkey(&profile.uri.pubkey).map_err(|e| format!("bad server pubkey: {e}"))?;
-    let max_up = profile
+    let max_up_full = profile
         .uri
         .domains
         .iter()
@@ -1684,9 +1787,9 @@ async fn perform_handshake(
         .min()
         .unwrap_or(0);
     let up_overhead = OUTER_DATA_HDR_LEN + AEAD_TAG_LEN + INNER_HDR_LEN;
-    if max_up <= up_overhead + 16 {
+    if max_up_full <= up_overhead + 16 {
         return Err(format!(
-            "domain too long for upstream payload ({max_up}B; try shorter domain or speed mode)"
+            "domain too long for upstream payload ({max_up_full}B; try shorter domain or speed mode)"
         ));
     }
 
@@ -1696,9 +1799,22 @@ async fn perform_handshake(
     let mut recv_buf = vec![0u8; 4096];
 
     let mut last_err = String::from("handshake timed out");
-    for (r_idx, resolver, carrier_hint, max_down_hint, edns_hint, slot_stealth, slot_tcp) in ordered {
+    for (r_idx, resolver, carrier_hint, max_down_hint, edns_hint, slot_stealth, slot_tcp, slot_qname) in ordered {
         let eff_tcp = use_tcp || slot_tcp;
         let eff_stealth = stealth_active || slot_stealth;
+        let max_up = if eff_tcp {
+            max_up_full
+        } else {
+            profile
+                .uri
+                .domains
+                .iter()
+                .map(|d| max_upstream_payload_with_qname(d, profile.encoding, eff_stealth, slot_qname))
+                .min()
+                .unwrap_or(max_up_full)
+                .max(up_overhead + 16)
+                .min(max_up_full)
+        };
         let carriers: Vec<Carrier> = if let Some(forced) = profile.carrier {
             vec![forced]
         } else if let Some(h) = carrier_hint {
@@ -1735,7 +1851,7 @@ async fn perform_handshake(
             let (cli_sec, cli_pub) = generate_x25519_keypair();
             let mut cli_nonce = [0u8; 8];
             OsRng.fill_bytes(&mut cli_nonce);
-            let mut flags = 0u8;
+            let mut flags = FLAG_EXT_WINDOW;
             if profile.enable_compression {
                 flags |= FLAG_COMPRESS;
             }
@@ -1765,17 +1881,18 @@ async fn perform_handshake(
                     continue;
                 }
             };
+            let exp_qname = extract_query_qname(&q);
             stats.queries_sent.fetch_add(1, Ordering::Relaxed);
             let hs_start = Instant::now();
             let raw_resp = if eff_tcp {
-                send_query_tcp(resolver, &q, protect, Duration::from_millis(2200)).await
+                send_query_tcp(resolver, &q, protect, Duration::from_millis(2600)).await
             } else {
                 if let Err(e) = sock.send_to(&q, resolver).await {
                     last_err = format!("send HELLO to {resolver}: {e}");
                     continue;
                 }
                 match tokio::time::timeout(
-                    Duration::from_millis(1400),
+                    Duration::from_millis(1800),
                     sock.recv_one(&mut recv_buf),
                 )
                 .await
@@ -1791,12 +1908,17 @@ async fn perform_handshake(
                 Ok(b) => b,
                 Err(e) => {
                     last_err = format!("{carrier:?} via {resolver}: {e}");
-                    pool.mark_fail(r_idx, Instant::now(), profile.carrier.is_none());
+                    pool.mark_fail(r_idx, exp_qname.as_deref().map(str::len).unwrap_or(90), Instant::now(), profile.carrier.is_none());
                     continue;
                 }
             };
-            let raw_payload = match parse_data_response_detailed(&resp_bytes, qid, profile.encoding)
-            {
+            let raw_payload = match parse_data_response_verified(
+                &resp_bytes,
+                qid,
+                exp_qname.as_deref(),
+                profile.encoding,
+                false,
+            ) {
                 Ok(p) => p,
                 Err(e) => {
                     if matches!(e, RespIssue::Truncated) {
@@ -1850,11 +1972,13 @@ async fn perform_handshake(
             };
             let allow_compress = profile.enable_compression && (ack.flags & FLAG_COMPRESS != 0);
             let allow_fec = profile.enable_fec && (ack.flags & FLAG_FEC != 0);
+            let ext_window = ack.flags & FLAG_EXT_WINDOW != 0;
+            let max_rwnd = if ext_window { EXT_RWND_PKTS } else { LEGACY_RWND_PKTS };
             let eff_down = ack.max_down.clamp(512, requested_down);
-            pool.mark_ok(r_idx);
-            pool.record_rtt(r_idx, hs_rtt);
-            pool.sticky_addr = Some(resolver);
             let now = Instant::now();
+            pool.mark_ok(r_idx, exp_qname.as_deref().map(str::len).unwrap_or(90), now);
+            pool.record_rtt(r_idx, hs_rtt);
+            pool.lock_to(resolver);
             let init_rtt = Duration::from_millis(
                 (seed_rtt_ms as u64)
                     .max(hs_rtt.as_millis() as u64)
@@ -1884,9 +2008,8 @@ async fn perform_handshake(
             logs.info(
                 "session",
                 format!(
-                    "connected sid=0x{sid:08x} via={tlabel} carrier={} sticky={resolver} domain={domain} rtt={}ms max_down={eff_down}B pipe={} verified={v_cnt}",
+                    "connected sid=0x{sid:08x} via={tlabel} carrier={} locked={resolver} qname={slot_qname} max_down={eff_down}B rwnd={max_rwnd} ext={ext_window} pipe={} verified={v_cnt}",
                     carrier.as_str(),
-                    init_rtt.as_millis(),
                     profile.pipeline,
                 ),
             );
@@ -1899,10 +2022,12 @@ async fn perform_handshake(
                     stealth: eff_stealth,
                     allow_compress,
                     allow_fec,
+                    ext_window,
+                    max_rwnd,
                     max_up,
                     max_up_body: max_up - up_overhead,
                     effective_max_down: eff_down,
-                    send_arq: SendTracker::new_with_rtt(allow_fec, MAX_RWND_PKTS as usize, init_rtt),
+                    send_arq: SendTracker::new_with_rtt(allow_fec, max_rwnd as usize, init_rtt),
                     recv_arq: RecvTracker::default(),
                     replay: ReplayWindow::default(),
                     fec_dec: FecDecoder::default(),
@@ -2013,20 +2138,37 @@ fn build_next_upstream(sess: &mut ActiveSession, now: Instant) -> Option<(u32, V
     let (ack_seq, sack_bits) = sess.recv_arq.ack_state();
 
     // Priority 1: selective retransmit (re-keyed to fresh outer sequence number / nonce).
-    let (body, track_new, rt_retries) = if let Some(rt) = sess.send_arq.pop_retransmit(now) {
+    let (body, track_new, rt_retries, ack_ext_wire) = if let Some(rt) = sess.send_arq.pop_retransmit(now) {
         if rt.body.len() <= max_body {
-            (rt.body, false, Some(rt.retries))
+            let ext_f = if sess.ext_window && sess.recv_arq.has_ext_gaps() && rt.body.len() + 25 <= max_body {
+                Some(SubFrame::AckExt {
+                    words: sess.recv_arq.ack_ext(),
+                })
+            } else {
+                None
+            };
+            (rt.body, false, Some(rt.retries), ext_f)
         } else {
             sess.send_arq
                 .record_retransmit(rt.seq, rt.body, rt.retries, now);
-            (Vec::new(), false, None)
+            (Vec::new(), false, None, None)
         }
     } else {
         let mut frames = Vec::new();
         let mut used = 0usize;
         let mut reliable = false;
 
-        // Priority 2: control frames (RST / Pong).
+        // Priority 2: ephemeral extended 256-bit SACK (never stored in in_flight or FEC so it cannot go stale!).
+        let ack_ext_wire = if sess.ext_window && sess.recv_arq.has_ext_gaps() && used + 25 <= max_body {
+            used += 25;
+            Some(SubFrame::AckExt {
+                words: sess.recv_arq.ack_ext(),
+            })
+        } else {
+            None
+        };
+
+        // Priority 3: control frames (RST / Pong).
         while let Some(front) = sess.ctrl_queue.front() {
             let need = front.encoded_len();
             if used + need > max_body {
@@ -2043,7 +2185,7 @@ fn build_next_upstream(sess: &mut ActiveSession, now: Instant) -> Option<(u32, V
         }
 
         // Priority 4: DRR across ready streams with Open+Data+Fin coalescing to shave RTTs.
-        if sess.send_arq.can_send(MAX_RWND_PKTS) {
+        if sess.send_arq.can_send(sess.max_rwnd) {
             let mut spins = sess.ready_ring.len();
             let mut remove_sids = Vec::new();
             while spins > 0 && used + 3 <= max_body {
@@ -2158,7 +2300,7 @@ fn build_next_upstream(sess: &mut ActiveSession, now: Instant) -> Option<(u32, V
         if let Some(raw) = fec_raw {
             sess.send_arq.push_fec_data(&raw);
         }
-        (body, reliable, None)
+        (body, reliable, None, ack_ext_wire)
     };
 
     let has_work = !body.is_empty() || rt_retries.is_some();
@@ -2170,12 +2312,21 @@ fn build_next_upstream(sess: &mut ActiveSession, now: Instant) -> Option<(u32, V
         sess.send_arq.record_sent(seq, body.clone(), now);
     }
 
+    let wire_body = if let Some(ext_f) = ack_ext_wire {
+        let mut wire = Vec::with_capacity(25 + body.len());
+        ext_f.encode_into(&mut wire);
+        wire.extend_from_slice(&body);
+        wire
+    } else {
+        body
+    };
+
     let hdr = encode_data_header(PKT_DATA, sess.sid, seq);
     let pt = DataPlaintext {
         ack_seq,
         sack_bits,
-        rwnd: MAX_RWND_PKTS,
-        body,
+        rwnd: sess.max_rwnd,
+        body: wire_body,
     };
     let pt_wire = pt.encode(sess.allow_compress);
     let mut ct = aead_seal(&sess.keys.c2s, true, seq, &hdr, &pt_wire).ok()?;
@@ -2223,22 +2374,20 @@ fn handle_downstream_packet(
     };
 
     sess.recv_arq.record(rseq);
-    sess.send_arq.on_ack(pt.ack_seq, pt.sack_bits, now);
     sess.last_rx_ok = now;
     stats.responses_ok.fetch_add(1, Ordering::Relaxed);
 
     let Ok(frames) = decode_subframes(&pt.body) else {
+        sess.send_arq.on_ack(pt.ack_seq, pt.sack_bits, now);
         return (true, false);
     };
-    if frames.is_empty() {
-        return (true, false);
-    }
-
+    let mut ack_ext: Option<[u64; 3]> = None;
     let mut fec_tag: Option<(u16, u8)> = None;
     let mut normal = Vec::with_capacity(frames.len());
     let mut parities = Vec::new();
     for f in frames {
         match f {
+            SubFrame::AckExt { words } => ack_ext = Some(words),
             SubFrame::FecTag { group_id, shard_idx } => fec_tag = Some((group_id, shard_idx)),
             SubFrame::FecParity {
                 group_id,
@@ -2249,6 +2398,11 @@ fn handle_downstream_packet(
             } => parities.push((group_id, data_shards, parity_shards, parity_idx, data)),
             other => normal.push(other),
         }
+    }
+    sess.send_arq
+        .on_ack_ext(pt.ack_seq, pt.sack_bits, ack_ext, now);
+    if normal.is_empty() && parities.is_empty() {
+        return (true, false);
     }
 
     let mut recovered = Vec::new();
@@ -2365,7 +2519,7 @@ async fn send_close_packet(
     let pt = DataPlaintext {
         ack_seq: sess.recv_arq.highest_recv,
         sack_bits: 0,
-        rwnd: MAX_RWND_PKTS,
+        rwnd: sess.max_rwnd,
         body: Vec::new(),
     };
     let Ok(ct) = aead_seal(&sess.keys.c2s, true, seq, &hdr, &pt.encode(false)) else {
@@ -2403,9 +2557,10 @@ async fn run_engine_loop(
     stop_flag: Arc<AtomicBool>,
     net_reset_flag: Arc<AtomicBool>,
     system_dns: Arc<Mutex<Vec<SocketAddr>>>,
+    pin_request: Arc<Mutex<Option<SocketAddr>>>,
     protect: Option<ProtectSocketFn>,
 ) {
-    let mut pool = ResolverPool::new(&profile.resolvers);
+    let mut pool = ResolverPool::new(&profile.resolvers, profile.safe_qname, profile.max_qname, profile.iran_safe);
     let mut backoff_ms = 400u64;
     let mut max_down_cap = profile.edns_udp_size.min(1232);
     let mut skip_probe_once = false;
@@ -2488,12 +2643,13 @@ async fn run_engine_loop(
             }
         };
 
-        let mut inflight: HashMap<u16, (Instant, usize)> = HashMap::new();
-        // Accepts valid DNS replies arriving *after* timeout (up to 8s) so jitter never drops live data!
-        let mut late_qids: HashMap<u16, (Instant, usize)> = HashMap::new();
+        let mut inflight: HashMap<u16, (Instant, usize, String, usize)> = HashMap::new();
+        // Retractable late-reply table (up to 10s): valid replies arriving after soft timeout
+        // both deliver data AND retract failure strikes + ease the self-gating pacer!
+        let mut late_qids: HashMap<u16, (Instant, usize, String, usize)> = HashMap::new();
         let mut recv_buf = vec![0u8; 4096];
         let mut tcp_rx_opt = if sess.use_tcp {
-            let (tx, rx) = mpsc::channel::<(u16, usize, Vec<u8>)>(96);
+            let (tx, rx) = mpsc::channel::<(u16, usize, Vec<u8>)>(256);
             Some((tx, rx))
         } else {
             None
@@ -2575,10 +2731,8 @@ async fn run_engine_loop(
         let mut last_poll_at = Instant::now() - Duration::from_secs(10);
         let mut last_metrics_at = Instant::now();
         let mut last_err_log_at = Instant::now() - Duration::from_secs(10);
-        let mut last_sticky_logged = pool.sticky_addr.map(|a| a.to_string()).unwrap_or_default();
         let mut consecutive_empty = 0u32;
         let mut consecutive_refused = 0u32;
-        let mut just_recvd = false;
         let mut session_lost = false;
         let mut fast_renegotiate = false;
 
@@ -2592,6 +2746,44 @@ async fn run_engine_loop(
                 break;
             }
 
+            if let Some(pin_addr) = pin_request.lock().ok().and_then(|mut g| g.take()) {
+                if let Some(idx) = pool.lock_to(pin_addr) {
+                    let c = pool.slots[idx].carrier_hint.unwrap_or(sess.carrier);
+                    let qcap = pool.slots[idx].qname_cap;
+                    let max_up_full = profile
+                        .uri
+                        .domains
+                        .iter()
+                        .map(|d| max_upstream_payload(d, profile.encoding, sess.stealth))
+                        .min()
+                        .unwrap_or(sess.max_up);
+                    let up_ovh = OUTER_DATA_HDR_LEN + AEAD_TAG_LEN + INNER_HDR_LEN;
+                    let new_up = if sess.use_tcp {
+                        max_up_full
+                    } else {
+                        profile
+                            .uri
+                            .domains
+                            .iter()
+                            .map(|d| max_upstream_payload_with_qname(d, profile.encoding, sess.stealth, qcap))
+                            .min()
+                            .unwrap_or(max_up_full)
+                            .max(up_ovh + 16)
+                            .min(max_up_full)
+                    };
+                    sess.max_up = new_up;
+                    sess.max_up_body = new_up.saturating_sub(up_ovh);
+                    logs.info("pool", format!("manually locked resolver -> {pin_addr} ({}, q={qcap})", c.as_str()));
+                    stats.set_active_link(
+                        pin_addr.to_string(),
+                        c,
+                        profile.uri.domains[0].clone(),
+                        pool.healthy_count(Instant::now()),
+                        sess.effective_max_down,
+                    );
+                }
+            }
+
             if sess.send_arq.needs_rekey() {
                 logs.info("crypto", "rotating ephemeral X25519 session keys before sequence cap");
                 fast_renegotiate = true;
@@ -2599,7 +2791,7 @@ async fn run_engine_loop(
                 break;
             }
 
-            // Hot-inject any newly verified resolvers discovered by the background scanner.
+            // Hot-inject newly verified standby resolvers without disturbing the locked active one.
             while let Ok(batch) = hot_rx.try_recv() {
                 let added = pool.apply_discovered(&batch);
                 if added > 0 {
@@ -2608,7 +2800,7 @@ async fn run_engine_loop(
                     stats.update_pool_counts(v, pool.healthy_count(Instant::now()), hv.saturating_sub(1));
                     logs.info(
                         "pool",
-                        format!("pool expanded: +{added} verified live resolver(s) ({v} total live)"),
+                        format!("standby pool expanded: +{added} verified backup(s) ({v} total live)"),
                     );
                     if v >= 24 {
                         break;
@@ -2623,6 +2815,24 @@ async fn run_engine_loop(
                 .active_streams
                 .store(sess.streams.len() as u64, Ordering::Relaxed);
 
+            // Sync live upstream budget with locked resolver's adaptive QNAME cap (101..253).
+            if !sess.use_tcp {
+                if let Some(li) = pool.locked_idx() {
+                    let qcap = pool.slots[li].qname_cap;
+                    let up_ovh = OUTER_DATA_HDR_LEN + AEAD_TAG_LEN + INNER_HDR_LEN;
+                    let desired_up = profile
+                        .uri
+                        .domains
+                        .iter()
+                        .map(|d| max_upstream_payload_with_qname(d, profile.encoding, sess.stealth, qcap))
+                        .min()
+                        .unwrap_or(sess.max_up)
+                        .max(up_ovh + 16);
+                    sess.max_up = desired_up;
+                    sess.max_up_body = desired_up.saturating_sub(up_ovh);
+                }
+            }
+
             let has_pending_work = !sess.ready_ring.is_empty()
                 || !sess.ctrl_queue.is_empty()
                 || !sess.send_arq.in_flight.is_empty()
@@ -2630,30 +2840,33 @@ async fn run_engine_loop(
                 || got_cmd;
             let active = !sess.streams.is_empty()
                 || has_pending_work
-                || now.duration_since(sess.last_data_activity) < Duration::from_millis(1400);
+                || now.duration_since(sess.last_data_activity) < Duration::from_millis(1600);
 
-            // Per-resolver slow-start + AIMD total window: anchored on sticky primary, spills seamlessly!
-            let aimd_pipe = pool.effective_total_cwnd(now, profile.pipeline);
+            // Keep WARM_IDLE_POLLS (4) FIFO-parked on v0.6+ servers so YouTube bursts leave in 0.5 RTT!
+            let idle_park_target = if sess.ext_window { WARM_IDLE_POLLS } else { 1 };
             let target_pipeline = if !active {
-                1
-            } else if has_pending_work || consecutive_empty < 20 {
-                aimd_pipe
+                idle_park_target
+            } else if has_pending_work || consecutive_empty < 32 {
+                profile.pipeline.min(sess.max_rwnd as usize)
             } else {
-                (aimd_pipe / 2).max(4)
+                (profile.pipeline / 2).max(idle_park_target)
             };
 
             let should_poll_idle = active
+                || inflight.len() < idle_park_target
                 || now.duration_since(last_poll_at) >= Duration::from_millis(profile.idle_poll_ms);
 
-            // Mild micro-pacing prevents cold thundering-herd UDP drops on rate-limited mobile towers
-            // while keeping ACK-clocked replies instantaneous.
-            let burst_cap = if just_recvd || has_pending_work { 12 } else { 4 };
+            let (lock_idx, lock_addr, lock_carrier) = pool.pick_locked(sess.carrier);
+            let slot_paced = pool.slots[lock_idx].is_paced(now);
+
+            // Unthrottled fast fill when healthy (pacer = 0ms); throttles smoothly ONLY on overload!
+            let burst_cap = if slot_paced { 1 } else { 32 };
             let mut sent_this_tick = 0usize;
             let mut sent_any = false;
-            while inflight.len() < target_pipeline && sent_this_tick < burst_cap && should_poll_idle {
-                if !active && !inflight.is_empty() {
-                    break;
-                }
+            while inflight.len() < target_pipeline
+                && sent_this_tick < burst_cap
+                && should_poll_idle
+            {
                 let qnow = Instant::now();
                 let Some((_, pkt, _)) = build_next_upstream(&mut sess, qnow) else {
                     break;
@@ -2666,28 +2879,29 @@ async fn run_engine_loop(
                 let dom_idx = sess.domain_cursor % profile.uri.domains.len();
                 sess.domain_cursor = sess.domain_cursor.wrapping_add(1);
                 let domain = &profile.uri.domains[dom_idx];
-                let (r_idx, resolver, q_carrier) = pool.pick_with_carrier(qnow, sess.carrier);
-                let slot_edns = if sess.use_tcp || pool.slots[r_idx].edns_hint == 0 {
+                let slot_edns = if sess.use_tcp || pool.slots[lock_idx].edns_hint == 0 {
                     0
                 } else {
-                    profile.edns_udp_size.min(pool.slots[r_idx].edns_hint)
+                    profile.edns_udp_size.min(pool.slots[lock_idx].edns_hint)
                 };
-                let slot_stealth = sess.stealth || pool.slots[r_idx].stealth_needed;
+                let slot_stealth = sess.stealth || pool.slots[lock_idx].stealth_needed;
 
                 let Ok(qwire) = build_query(
                     qid,
                     domain,
                     &pkt,
-                    q_carrier,
+                    lock_carrier,
                     profile.encoding,
                     slot_edns,
                     slot_stealth,
                 ) else {
                     break;
                 };
+                let exp_qname = extract_query_qname(&qwire).unwrap_or_default();
+                let qname_len = exp_qname.len();
                 stats.queries_sent.fetch_add(1, Ordering::Relaxed);
-                inflight.insert(qid, (qnow, r_idx));
-                pool.on_send(r_idx);
+                inflight.insert(qid, (qnow, lock_idx, exp_qname, qname_len));
+                pool.on_send(lock_idx);
                 last_poll_at = qnow;
                 sent_any = true;
                 sent_this_tick += 1;
@@ -2698,51 +2912,61 @@ async fn run_engine_loop(
                     let qclone = qwire;
                     tokio::spawn(async move {
                         if let Ok(reply) =
-                            send_query_tcp(resolver, &qclone, &prot, Duration::from_millis(3000))
+                            send_query_tcp(lock_addr, &qclone, &prot, Duration::from_millis(3500))
                                 .await
                         {
-                            let _ = tx.send((qid, r_idx, reply)).await;
+                            let _ = tx.send((qid, lock_idx, reply)).await;
                         }
                     });
-                } else if let Err(e) = sock.send_to(&qwire, resolver).await {
-                    logs.debug("udp", format!("send_to {resolver} error: {e}"));
+                } else if let Err(e) = sock.send_to(&qwire, lock_addr).await {
+                    logs.debug("udp", format!("send_to {lock_addr} error: {e}"));
                     inflight.remove(&qid);
-                    pool.on_inflight_done(r_idx);
-                    let _ = pool.mark_fail(r_idx, qnow, profile.carrier.is_none());
+                    pool.on_inflight_done(lock_idx);
+                    let _ = pool.mark_fail(lock_idx, qname_len, qnow, profile.carrier.is_none());
+                    break;
                 }
 
-                if !active {
+                if !active && inflight.len() >= idle_park_target {
                     break;
                 }
             }
-            just_recvd = false;
 
-            let wait_dur = if active && inflight.len() < target_pipeline && sent_any {
-                // Micro-pace remaining cold burst smoothly across ~2ms ticks.
-                Duration::from_millis(2)
+            let wait_dur = if slot_paced {
+                pool.slots[lock_idx]
+                    .pacer_interval
+                    .clamp(Duration::from_millis(4), Duration::from_millis(50))
+            } else if active && inflight.len() < target_pipeline && sent_any {
+                Duration::from_millis(1)
             } else if active && (!inflight.is_empty() || sent_any) {
-                Duration::from_millis(6)
-            } else if active {
-                Duration::from_millis(14)
+                Duration::from_millis(4)
             } else {
                 Duration::from_millis(profile.idle_poll_ms.min(250))
             };
 
             let auto_carrier_allowed = profile.carrier.is_none();
+            let indexed_addrs = sess.ext_window;
             let mut process_reply = |raw_dns: &[u8],
                                      rid: u16,
                                      sent_at: Instant,
                                      r_idx: usize,
+                                     exp_qname: &str,
+                                     qname_len: usize,
                                      sess: &mut ActiveSession,
                                      pool: &mut ResolverPool| {
                 let recv_at = Instant::now();
                 let rtt = recv_at.saturating_duration_since(sent_at);
-                match parse_data_response_detailed(raw_dns, rid, profile.encoding) {
+                match parse_data_response_verified(
+                    raw_dns,
+                    rid,
+                    (!exp_qname.is_empty()).then_some(exp_qname),
+                    profile.encoding,
+                    indexed_addrs,
+                ) {
                     Ok(raw) => {
                         let (accepted, had_data) =
                             handle_downstream_packet(sess, &raw, recv_at, &stats, &logs);
                         if accepted {
-                            pool.mark_ok(r_idx);
+                            pool.mark_ok(r_idx, qname_len, recv_at);
                             pool.record_rtt(r_idx, rtt);
                             sess.send_arq.observe_rtt(rtt);
                             consecutive_refused = 0;
@@ -2755,26 +2979,19 @@ async fn run_engine_loop(
                     }
                     Err(RespIssue::Truncated) => {
                         stats.truncated_replies.fetch_add(1, Ordering::Relaxed);
-                        // Step down ONLY this truncating resolver instead of throttling the whole pool!
                         if let Some(smaller) = pool.step_down_resolver_udp(r_idx) {
                             if last_err_log_at.elapsed() >= Duration::from_secs(3) {
                                 last_err_log_at = Instant::now();
                                 logs.warn(
                                     "dns",
                                     format!(
-                                        "resolver {} truncated (TC=1); stepped its EDNS down to {smaller}B (pool unaffected)",
+                                        "resolver {} truncated (TC=1); stepped its EDNS down to {smaller}B",
                                         pool.slots[r_idx].addr
                                     ),
                                 );
                             }
                         } else {
-                            let (log_cd, _) = pool.mark_fail(r_idx, recv_at, auto_carrier_allowed);
-                            if log_cd {
-                                logs.warn(
-                                    "dns",
-                                    format!("resolver {} still truncating at 512B; backing off", pool.slots[r_idx].addr),
-                                );
-                            }
+                            let _ = pool.mark_fail(r_idx, qname_len, recv_at, auto_carrier_allowed);
                             if pool.healthy_verified_count(recv_at) == 0 {
                                 if let Some(smaller) = step_down_max_udp(sess.effective_max_down) {
                                     max_down_cap = smaller;
@@ -2787,7 +3004,7 @@ async fn run_engine_loop(
                     Err(RespIssue::Rcode(RCODE_REFUSED)) => {
                         stats.server_refused.fetch_add(1, Ordering::Relaxed);
                         consecutive_refused = consecutive_refused.saturating_add(1);
-                        if consecutive_refused >= 3 {
+                        if consecutive_refused >= 4 {
                             logs.warn(
                                 "session",
                                 "server refused session (expired/restarted); reconnecting immediately",
@@ -2798,13 +3015,12 @@ async fn run_engine_loop(
                         }
                     }
                     Err(RespIssue::Rcode(rc)) => {
-                        let (log_cd, rotated) = pool.mark_fail(r_idx, recv_at, auto_carrier_allowed);
-                        if let Some(nc) = rotated {
+                        if let Some(nc) = pool.mark_fail(r_idx, qname_len, recv_at, auto_carrier_allowed) {
                             logs.info(
                                 "dns",
-                                format!("resolver {} rcode={rc}; rotating carrier to {}", pool.slots[r_idx].addr, nc.as_str()),
+                                format!("resolver {} rcode={rc}; trying carrier {} (staying locked)", pool.slots[r_idx].addr, nc.as_str()),
                             );
-                        } else if log_cd || last_err_log_at.elapsed() >= Duration::from_secs(4) {
+                        } else if last_err_log_at.elapsed() >= Duration::from_secs(4) {
                             last_err_log_at = Instant::now();
                             logs.warn(
                                 "dns",
@@ -2829,21 +3045,20 @@ async fn run_engine_loop(
                     biased;
                     _ = tx_notify.notified() => {}
                     maybe_msg = tcp_rx.recv() => {
-                        just_recvd = true;
                         if let Some((rid, _, data)) = maybe_msg {
-                            if let Some((sent_at, r_idx)) = inflight.remove(&rid) {
+                            if let Some((sent_at, r_idx, eq, ql)) = inflight.remove(&rid) {
                                 pool.on_inflight_done(r_idx);
-                                process_reply(&data, rid, sent_at, r_idx, &mut sess, &mut pool);
-                            } else if let Some((sent_at, r_idx)) = late_qids.remove(&rid) {
-                                process_reply(&data, rid, sent_at, r_idx, &mut sess, &mut pool);
+                                process_reply(&data, rid, sent_at, r_idx, &eq, ql, &mut sess, &mut pool);
+                            } else if let Some((sent_at, r_idx, eq, ql)) = late_qids.remove(&rid) {
+                                process_reply(&data, rid, sent_at, r_idx, &eq, ql, &mut sess, &mut pool);
                             }
                         }
                         while let Ok((rid, _, data)) = tcp_rx.try_recv() {
-                            if let Some((sent_at, r_idx)) = inflight.remove(&rid) {
+                            if let Some((sent_at, r_idx, eq, ql)) = inflight.remove(&rid) {
                                 pool.on_inflight_done(r_idx);
-                                process_reply(&data, rid, sent_at, r_idx, &mut sess, &mut pool);
-                            } else if let Some((sent_at, r_idx)) = late_qids.remove(&rid) {
-                                process_reply(&data, rid, sent_at, r_idx, &mut sess, &mut pool);
+                                process_reply(&data, rid, sent_at, r_idx, &eq, ql, &mut sess, &mut pool);
+                            } else if let Some((sent_at, r_idx, eq, ql)) = late_qids.remove(&rid) {
+                                process_reply(&data, rid, sent_at, r_idx, &eq, ql, &mut sess, &mut pool);
                             }
                         }
                     }
@@ -2854,15 +3069,14 @@ async fn run_engine_loop(
                     biased;
                     _ = tx_notify.notified() => {}
                     res = sock.recv_one(&mut recv_buf) => {
-                        just_recvd = true;
                         if let Ok(n) = res {
                             if n >= 2 {
                                 let rid = u16::from_be_bytes([recv_buf[0], recv_buf[1]]);
-                                if let Some((sent_at, r_idx)) = inflight.remove(&rid) {
+                                if let Some((sent_at, r_idx, eq, ql)) = inflight.remove(&rid) {
                                     pool.on_inflight_done(r_idx);
-                                    process_reply(&recv_buf[..n], rid, sent_at, r_idx, &mut sess, &mut pool);
-                                } else if let Some((sent_at, r_idx)) = late_qids.remove(&rid) {
-                                    process_reply(&recv_buf[..n], rid, sent_at, r_idx, &mut sess, &mut pool);
+                                    process_reply(&recv_buf[..n], rid, sent_at, r_idx, &eq, ql, &mut sess, &mut pool);
+                                } else if let Some((sent_at, r_idx, eq, ql)) = late_qids.remove(&rid) {
+                                    process_reply(&recv_buf[..n], rid, sent_at, r_idx, &eq, ql, &mut sess, &mut pool);
                                 }
                             }
                         }
@@ -2872,11 +3086,11 @@ async fn run_engine_loop(
                             };
                             if n >= 2 {
                                 let rid = u16::from_be_bytes([recv_buf[0], recv_buf[1]]);
-                                if let Some((sent_at, r_idx)) = inflight.remove(&rid) {
+                                if let Some((sent_at, r_idx, eq, ql)) = inflight.remove(&rid) {
                                     pool.on_inflight_done(r_idx);
-                                    process_reply(&recv_buf[..n], rid, sent_at, r_idx, &mut sess, &mut pool);
-                                } else if let Some((sent_at, r_idx)) = late_qids.remove(&rid) {
-                                    process_reply(&recv_buf[..n], rid, sent_at, r_idx, &mut sess, &mut pool);
+                                    process_reply(&recv_buf[..n], rid, sent_at, r_idx, &eq, ql, &mut sess, &mut pool);
+                                } else if let Some((sent_at, r_idx, eq, ql)) = late_qids.remove(&rid) {
+                                    process_reply(&recv_buf[..n], rid, sent_at, r_idx, &eq, ql, &mut sess, &mut pool);
                                 }
                             }
                         }
@@ -2889,69 +3103,71 @@ async fn run_engine_loop(
                 break;
             }
 
-            // Reclaim stalled pipeline slots into `late_qids` quickly (1.1s..4.0s) so a dying resolver
-            // stops hogging bandwidth while late valid replies arriving within 8s are still accepted!
+            // Reclaim stalled slots into retractable `late_qids` (10s window).
             let now2 = Instant::now();
             let q_timeout = sess
                 .send_arq
                 .rto()
-                .mul_f32(1.8)
-                .clamp(Duration::from_millis(1100), Duration::from_millis(4000));
+                .mul_f32(2.0)
+                .clamp(Duration::from_millis(1600), Duration::from_millis(4500));
             let mut expired = Vec::new();
-            inflight.retain(|&qid, &mut (sent_at, r_idx)| {
-                if now2.duration_since(sent_at) >= q_timeout {
-                    expired.push((qid, sent_at, r_idx));
+            inflight.retain(|&qid, (sent_at, r_idx, eq, ql)| {
+                if now2.duration_since(*sent_at) >= q_timeout {
+                    expired.push((qid, *sent_at, *r_idx, eq.clone(), *ql));
                     false
                 } else {
                     true
                 }
             });
-            for (qid, sent_at, r_idx) in expired {
+            for (qid, sent_at, r_idx, eq, ql) in expired {
                 pool.on_inflight_done(r_idx);
-                late_qids.insert(qid, (sent_at, r_idx));
-                let (log_cd, rotated) = pool.mark_fail(r_idx, now2, auto_carrier_allowed);
-                if let Some(nc) = rotated {
+                late_qids.insert(qid, (sent_at, r_idx, eq, ql));
+                if let Some(nc) = pool.mark_fail(r_idx, ql, now2, auto_carrier_allowed) {
                     logs.info(
                         "dns",
-                        format!("resolver {} stalled; trying carrier {}", pool.slots[r_idx].addr, nc.as_str()),
-                    );
-                } else if log_cd {
-                    logs.warn(
-                        "failover",
-                        format!(
-                            "resolver {} backing off ({} verified healthy left)",
-                            pool.slots[r_idx].addr,
-                            pool.healthy_verified_count(now2)
-                        ),
+                        format!("resolver {} timed out repeatedly; testing carrier {} (staying locked)", pool.slots[r_idx].addr, nc.as_str()),
                     );
                 }
             }
-            late_qids.retain(|_, (sent_at, _)| now2.duration_since(*sent_at) < Duration::from_secs(8));
+            late_qids.retain(|_, (sent_at, _, _, _)| now2.duration_since(*sent_at) < Duration::from_secs(10));
 
-            if now2.duration_since(last_metrics_at) >= Duration::from_millis(250) {
-                last_metrics_at = now2;
-                let v_cnt = pool.verified_count();
-                let hv_cnt = pool.healthy_verified_count(now2);
-                let sticky_opt = pool.refresh_sticky(now2);
-                if let Some(si) = sticky_opt {
-                    let s = &pool.slots[si];
-                    let s_str = s.addr.to_string();
-                    let s_car = s.carrier_hint.unwrap_or(sess.carrier);
-                    if !last_sticky_logged.is_empty() && last_sticky_logged != s_str {
-                        logs.info(
-                            "pool",
-                            format!("sticky primary -> {s_str} ({}, {:.0}ms)", s_car.as_str(), s.rtt_ewma_ms),
-                        );
-                    }
-                    last_sticky_logged = s_str.clone();
+            // Confirmed-dead-only failover: switch OFF the locked primary ONLY after >= 6 strikes
+            // AND >= 8s of ZERO valid authenticated replies!
+            if let Some((old_addr, new_addr, dead_secs, strikes)) = pool.maybe_failover_if_dead(now2) {
+                logs.warn(
+                    "failover",
+                    format!("active resolver {old_addr} confirmed dead ({dead_secs}s, {strikes} timeouts) -> locked to {new_addr}"),
+                );
+                if let Some(ni) = pool.locked_idx() {
+                    let nc = pool.slots[ni].carrier_hint.unwrap_or(sess.carrier);
                     stats.set_active_link(
-                        s_str,
-                        s_car,
+                        new_addr.to_string(),
+                        nc,
                         profile.uri.domains[0].clone(),
                         pool.healthy_count(now2),
                         sess.effective_max_down,
                     );
                 }
+            }
+
+            if now2.duration_since(last_metrics_at) >= Duration::from_millis(250) {
+                last_metrics_at = now2;
+                let v_cnt = pool.verified_count();
+                let hv_cnt = pool.healthy_verified_count(now2);
+                let (qcap, pacer_ms, tstreak) = if let Some(li) = pool.locked_idx() {
+                    let s = &pool.slots[li];
+                    let sc = s.carrier_hint.unwrap_or(sess.carrier);
+                    stats.set_active_link(
+                        s.addr.to_string(),
+                        sc,
+                        profile.uri.domains[0].clone(),
+                        pool.healthy_count(now2),
+                        sess.effective_max_down,
+                    );
+                    (s.qname_cap, s.pacer_interval.as_millis() as u32, s.consecutive_fails)
+                } else {
+                    (profile.safe_qname, 0, 0)
+                };
                 stats
                     .retransmits
                     .store(sess.send_arq.retransmits, Ordering::Relaxed);
@@ -2964,13 +3180,18 @@ async fn run_engine_loop(
                     target_pipeline,
                     v_cnt,
                     hv_cnt.saturating_sub(1),
+                    sess.ext_window,
+                    qcap,
+                    pacer_ms,
+                    tstreak,
+                    pool.snapshot_entries(sess.carrier),
                 );
             }
 
-            if now2.duration_since(sess.last_rx_ok) >= Duration::from_secs(18) {
+            if now2.duration_since(sess.last_rx_ok) >= Duration::from_secs(24) {
                 logs.warn(
                     "session",
-                    "no server response for 18s; rediscovering live resolvers from candidate pool",
+                    "no server response for 24s; rediscovering live resolvers from candidate pool",
                 );
                 stats.set_error("server response timed out");
                 force_full_scan = true;
@@ -3024,6 +3245,7 @@ mod tests {
             carrier,
             rtt_ms,
             max_udp_payload: 1232,
+            max_qname: 253,
             edns_used: 1232,
             stealth_needed: false,
             use_tcp: false,
@@ -3032,48 +3254,60 @@ mod tests {
     }
 
     #[test]
-    fn resolver_pool_sticky_hysteresis_spillover_and_failover() {
+    fn resolver_pool_stays_locked_until_confirmed_dead() {
         let a: SocketAddr = "1.1.1.1:53".parse().unwrap();
         let b: SocketAddr = "8.8.8.8:53".parse().unwrap();
         let c: SocketAddr = "9.9.9.9:53".parse().unwrap();
-        let mut pool = ResolverPool::new(&[a, b, c]);
+        let mut pool = ResolverPool::new(&[a, b, c], 101, 253, false);
         pool.apply_discovered(&[disc(b, Carrier::Txt, 180), disc(c, Carrier::Svcb, 95)]);
         let now = Instant::now();
 
-        // Anchors on fastest verified resolver (c), ignoring untested (a).
-        let (idx_c, chosen1, c1) = pool.pick_with_carrier(now, Carrier::Txt);
+        // Locked onto c. Even if b suddenly gets much faster (10ms!), pool NEVER switches off c.
+        let (idx_c, chosen1, c1) = pool.pick_locked(Carrier::Txt);
         assert_eq!(chosen1, c);
         assert_eq!(c1, Carrier::Svcb);
-        assert_eq!(pool.pick_with_carrier(now, Carrier::Txt).1, c);
+        let idx_b = pool.slots.iter().position(|s| s.addr == b).unwrap();
+        pool.slots[idx_b].rtt_ewma_ms = 10.0;
+        assert_eq!(pool.pick_locked(Carrier::Txt).1, c);
 
-        // Saturate sticky resolver c up to its cwnd (4) -> spills smoothly onto verified backup b!
-        for _ in 0..4 {
-            pool.on_send(idx_c);
+        // Even 3 timeouts (< 6 strikes or < 8s) MUST NOT switch away from locked c.
+        for i in 0..3 {
+            let _ = pool.mark_fail(idx_c, 180, now + Duration::from_millis(i * 1100), true);
         }
-        let (_, spilled, sc) = pool.pick_with_carrier(now, Carrier::Null);
-        assert_eq!(spilled, b);
-        assert_eq!(sc, Carrier::Txt);
+        assert!(pool.maybe_failover_if_dead(now + Duration::from_millis(3000)).is_none());
+        assert_eq!(pool.pick_locked(Carrier::Txt).1, c);
 
-        // Debounced strikes: strike #2 rotates carrier; strike #3 cools c down & promotes b as sticky.
-        let (cd1, rot1) = pool.mark_fail(idx_c, now, true);
-        assert!(!cd1 && rot1.is_none());
-        let (cd2, rot2) = pool.mark_fail(idx_c, now + Duration::from_millis(1300), true);
-        assert!(!cd2 && rot2.is_some());
-        let (cd3, _) = pool.mark_fail(idx_c, now + Duration::from_millis(2600), true);
-        assert!(cd3);
-        let (_, chosen2, _) = pool.pick_with_carrier(now + Duration::from_millis(2700), Carrier::Null);
-        assert_eq!(chosen2, b);
+        // A valid (late) reply retracts the timeout window and clears strikes + resets pacer.
+        pool.mark_ok(idx_c, 100, now + Duration::from_millis(3200));
+        assert_eq!(pool.slots[idx_c].consecutive_fails, 0);
+        assert!(pool.slots[idx_c].timeout_only_since.is_none());
+
+        // Only 6 consecutive strikes spanning >= 8s with zero valid replies triggers failover!
+        let t_dead = now + Duration::from_secs(10);
+        for i in 0..6 {
+            let _ = pool.mark_fail(idx_c, 180, t_dead + Duration::from_millis(i * 1700), true);
+        }
+        let sw = pool.maybe_failover_if_dead(t_dead + Duration::from_secs(9));
+        assert!(sw.is_some());
+        assert_eq!(pool.pick_locked(Carrier::Txt).1, b);
     }
 
     #[test]
-    fn resolver_pool_step_down_is_per_resolver() {
+    fn resolver_pool_step_down_and_qname_canary() {
         let a: SocketAddr = "1.1.1.1:53".parse().unwrap();
         let b: SocketAddr = "8.8.8.8:53".parse().unwrap();
-        let mut pool = ResolverPool::new(&[a, b]);
+        let mut pool = ResolverPool::new(&[a, b], 101, 253, false);
         pool.apply_discovered(&[disc(a, Carrier::Txt, 80), disc(b, Carrier::Null, 90)]);
         assert_eq!(pool.step_down_resolver_udp(0), Some(900));
         assert_eq!(pool.slots[0].max_down_hint, 900);
-        // Second resolver remains untouched at full 1232B capacity!
         assert_eq!(pool.slots[1].max_down_hint, 1232);
+
+        // Long QNAME fails twice while short canaries succeed -> steps QNAME budget down cleanly!
+        let t = Instant::now();
+        pool.mark_fail(0, 220, t, false);
+        pool.mark_fail(0, 220, t + Duration::from_millis(1200), false);
+        pool.mark_ok(0, 95, t + Duration::from_millis(1400));
+        pool.mark_ok(0, 95, t + Duration::from_millis(1600));
+        assert_eq!(pool.slots[0].qname_cap, 180);
     }
 }

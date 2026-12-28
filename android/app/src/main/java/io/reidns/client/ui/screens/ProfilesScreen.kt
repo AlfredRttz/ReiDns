@@ -24,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.CloudDownload
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
@@ -35,6 +36,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -67,6 +69,7 @@ fun ProfilesScreen(
     candidateSourceName: String,
     onSelect: (String) -> Unit,
     onImportUri: (String, String?) -> Result<ServerProfile>,
+    onImportSubscription: (String, (Result<Int>) -> Unit) -> Unit,
     onImportResolversFile: () -> Unit,
     onDuplicate: (String) -> Unit,
     onSaveManual: (String?, String, String, String, String, String, String) -> Result<ServerProfile>,
@@ -74,6 +77,7 @@ fun ProfilesScreen(
 ) {
     val ctx = LocalContext.current
     var showImportDialog by remember { mutableStateOf(false) }
+    var showSubDialog by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<ServerProfile?>(null) }
     var showManualDialog by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<ServerProfile?>(null) }
@@ -99,6 +103,15 @@ fun ProfilesScreen(
         ) {
             Text("Profiles", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedButton(
+                    onClick = { showSubDialog = true },
+                    shape = RoundedCornerShape(10.dp),
+                    border = BorderStroke(1.dp, SignalColors.Coffee.copy(alpha = 0.55f))
+                ) {
+                    Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Coffee)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Sub", color = SignalColors.Coffee, fontSize = 12.sp)
+                }
                 OutlinedButton(
                     onClick = { showImportDialog = true },
                     shape = RoundedCornerShape(10.dp),
@@ -330,6 +343,78 @@ fun ProfilesScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showImportDialog = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showSubDialog) {
+        var subUrl by remember { mutableStateOf("") }
+        var loading by remember { mutableStateOf(false) }
+        var errText by remember { mutableStateOf<String?>(null) }
+        AlertDialog(
+            onDismissRequest = { if (!loading) showSubDialog = false },
+            containerColor = SignalColors.Card,
+            title = { Text("Import HTTPS Subscription") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        "Paste an https:// URL returning one or more reidns:// URIs (plain text or base64).",
+                        color = SignalColors.TextSecondary,
+                        fontSize = 12.sp
+                    )
+                    OutlinedTextField(
+                        value = subUrl,
+                        onValueChange = { subUrl = it; errText = null },
+                        label = { Text("https://...") },
+                        singleLine = true,
+                        enabled = !loading,
+                        isError = errText != null,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    if (errText != null) {
+                        Text(errText!!, color = SignalColors.Coral, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
+                    }
+                    if (loading) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = SignalColors.Coffee)
+                            Text("Fetching subscription…", color = SignalColors.TextSecondary, fontSize = 12.sp)
+                        }
+                    } else {
+                        TextButton(onClick = {
+                            val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                            if (clip.isNotBlank()) {
+                                subUrl = clip.trim()
+                                errText = null
+                            }
+                        }) {
+                            Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Paste from clipboard")
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !loading && subUrl.isNotBlank(),
+                    onClick = {
+                        loading = true
+                        errText = null
+                        onImportSubscription(subUrl.trim()) { res ->
+                            loading = false
+                            res.onSuccess { cnt ->
+                                showSubDialog = false
+                                Toast.makeText(ctx, "Imported $cnt profile(s) from subscription", Toast.LENGTH_LONG).show()
+                            }.onFailure { e ->
+                                errText = e.message ?: "Subscription fetch failed"
+                            }
+                        }
+                    }
+                ) { Text("Fetch") }
+            },
+            dismissButton = {
+                TextButton(enabled = !loading, onClick = { showSubDialog = false }) { Text("Cancel") }
             }
         )
     }

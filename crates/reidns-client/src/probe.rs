@@ -1,12 +1,16 @@
 use crate::config::parse_resolver_addr;
 use rand_core::{OsRng, RngCore};
-use reidns_proto::codec::LabelEncoding;
+use reidns_proto::codec::{max_upstream_payload_with_qname, LabelEncoding};
 use reidns_proto::config::ClientUri;
 use reidns_proto::crypto::{
     ct_eq, generate_x25519_keypair, parse_server_pubkey, verify_handshake,
 };
-use reidns_proto::frame::{pack_meta, unpack_meta, Hello, HelloAck, FLAG_COMPRESS, FLAG_FEC, PKT_PROBE};
-use reidns_proto::wire::{build_query, parse_data_response_detailed, Carrier, RespIssue};
+use reidns_proto::frame::{
+    pack_meta, unpack_meta, Hello, HelloAck, FLAG_COMPRESS, FLAG_EXT_WINDOW, FLAG_FEC, PKT_PROBE,
+};
+use reidns_proto::wire::{
+    build_query, extract_query_qname, parse_data_response_verified, Carrier, RespIssue,
+};
 use serde::Serialize;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -55,6 +59,8 @@ pub struct ResolverProbeResult {
     pub best_carrier: Option<String>,
     pub best_rtt_ms: u32,
     pub max_udp_payload: u16,
+    /// Largest QNAME length verified to cross this resolver (101..253).
+    pub max_qname: usize,
     pub supports_compress: bool,
     pub supports_fec: bool,
     pub working_carriers: Vec<String>,
@@ -132,6 +138,8 @@ pub struct DiscoveredResolver {
     pub carrier: Carrier,
     pub rtt_ms: u32,
     pub max_udp_payload: u16,
+    /// Largest DNS QNAME length verified to pass this resolver (`101..=253`).
+    pub max_qname: usize,
     /// EDNS0 UDP size that actually succeeded (`0` means no OPT RR).
     pub edns_used: u16,
     /// True if this resolver required stealth `<=22`-char DNS labels to bypass DPI.
@@ -208,6 +216,7 @@ pub async fn probe_single_carrier_protected(
 
     let pkt = build_query(qid, domain, &payload, carrier, enc, edns_udp_size, stealth)
         .map_err(|e| e.to_string())?;
+    let exp_qname = extract_query_qname(&pkt);
     let started = Instant::now();
     sock.send_to(&pkt, resolver)
         .await
@@ -220,7 +229,8 @@ pub async fn probe_single_carrier_protected(
         .map_err(|e| format!("recv: {e}"))?;
     let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
 
-    let raw = parse_data_response_detailed(&buf[..n], qid, enc).map_err(|e| e.to_string())?;
+    let raw = parse_data_response_verified(&buf[..n], qid, exp_qname.as_deref(), enc, false)
+        .map_err(|e| e.to_string())?;
     if raw.len() < 8 {
         return Err("short probe reply".into());
     }
@@ -262,6 +272,7 @@ pub async fn probe_single_carrier_tcp(
     OsRng.fill_bytes(&mut payload[1..5]);
     let pkt = build_query(qid, domain, &payload, carrier, enc, 0, stealth)
         .map_err(|e| e.to_string())?;
+    let exp_qname = extract_query_qname(&pkt);
     let qlen = (pkt.len() as u16).to_be_bytes();
     let started = Instant::now();
     let buf = tokio::time::timeout(timeout, async {
@@ -284,7 +295,8 @@ pub async fn probe_single_carrier_tcp(
     .map_err(|_| "tcp io timeout".to_string())?
     .map_err(|e| format!("tcp io: {e}"))?;
     let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-    let raw = parse_data_response_detailed(&buf, qid, enc).map_err(|e| e.to_string())?;
+    let raw = parse_data_response_verified(&buf, qid, exp_qname.as_deref(), enc, false)
+        .map_err(|e| e.to_string())?;
     if raw.len() < 8 || unpack_meta(raw[0]).map_err(|e| e.to_string())? != PKT_PROBE {
         return Err("bad tcp probe reply".into());
     }
@@ -294,7 +306,7 @@ pub async fn probe_single_carrier_tcp(
     Ok((rtt_ms, max_udp, flags, tag_ok))
 }
 
-/// Verifies a resolver can carry a full encrypted `HELLO` -> signed `HELLO_ACK` exchange
+/// Performs a full Ed25519-authenticated DNS handshake via `resolver`
 /// over TCP/53 framing.
 #[allow(clippy::too_many_arguments)]
 pub async fn verify_handshake_tcp_via(
@@ -327,11 +339,12 @@ pub async fn verify_handshake_tcp_via(
         client_ephem: cli_pub,
         client_nonce: cli_nonce,
         max_down: 4096,
-        flags: FLAG_COMPRESS | FLAG_FEC,
+        flags: FLAG_COMPRESS | FLAG_FEC | FLAG_EXT_WINDOW,
     };
     let qid = (OsRng.next_u32() as u16).max(1);
     let pkt = build_query(qid, domain, &hello.encode(), carrier, enc, 0, stealth)
         .map_err(|e| e.to_string())?;
+    let exp_qname = extract_query_qname(&pkt);
     let qlen = (pkt.len() as u16).to_be_bytes();
     let started = Instant::now();
     let buf = tokio::time::timeout(timeout, async {
@@ -354,7 +367,8 @@ pub async fn verify_handshake_tcp_via(
     .map_err(|_| "tcp hs timeout".to_string())?
     .map_err(|e| format!("tcp hs io: {e}"))?;
     let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-    let raw = parse_data_response_detailed(&buf, qid, enc).map_err(|e| e.to_string())?;
+    let raw = parse_data_response_verified(&buf, qid, exp_qname.as_deref(), enc, false)
+        .map_err(|e| e.to_string())?;
     let ack = HelloAck::decode(&raw).map_err(|e| e.to_string())?;
     if ack.session_id != sid {
         return Err("sid mismatch".into());
@@ -372,7 +386,63 @@ pub async fn verify_handshake_tcp_via(
     Ok((rtt_ms, ack.max_down.clamp(512, 4096)))
 }
 
-/// Verifies a resolver can carry a full encrypted `HELLO` -> signed `HELLO_ACK` exchange
+/// Probes the largest QNAME length (`253 -> 180 -> 140 -> 101`) that actually crosses `resolver`.
+/// Fixes the classic Iran ISP bug where a 90-char `HELLO` succeeds but 253-char data queries drop!
+#[allow(clippy::too_many_arguments)]
+pub async fn probe_qname_capacity(
+    resolver: SocketAddr,
+    domain: &str,
+    enc: LabelEncoding,
+    expected_tag: [u8; 4],
+    carrier: Carrier,
+    stealth: bool,
+    edns_udp_size: u16,
+    timeout: Duration,
+    protect: Option<&ProbeProtectFn>,
+) -> usize {
+    for &target_qname in &[253usize, 180, 140] {
+        let cap = max_upstream_payload_with_qname(domain, enc, stealth, target_qname);
+        if cap < 16 {
+            continue;
+        }
+        let bind_addr = if resolver.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+        let Ok(sock) = UdpSocket::bind(bind_addr).await else {
+            return 101;
+        };
+        #[cfg(unix)]
+        if let Some(f) = protect {
+            use std::os::unix::io::AsRawFd;
+            let _ = f(sock.as_raw_fd());
+        }
+        let qid = (OsRng.next_u32() as u16).max(1);
+        let mut payload = vec![0u8; cap];
+        payload[0] = pack_meta(PKT_PROBE);
+        OsRng.fill_bytes(&mut payload[1..]);
+        let Ok(pkt) = build_query(qid, domain, &payload, carrier, enc, edns_udp_size, stealth) else {
+            continue;
+        };
+        let exp_qname = extract_query_qname(&pkt);
+        if sock.send_to(&pkt, resolver).await.is_err() {
+            continue;
+        }
+        let mut buf = vec![0u8; 4096];
+        if let Ok(Ok((n, _))) = tokio::time::timeout(timeout, sock.recv_from(&mut buf)).await {
+            if let Ok(raw) =
+                parse_data_response_verified(&buf[..n], qid, exp_qname.as_deref(), enc, false)
+            {
+                if raw.len() >= 8
+                    && unpack_meta(raw[0]).ok() == Some(PKT_PROBE)
+                    && ct_eq(&raw[4..8], &expected_tag)
+                {
+                    return target_qname;
+                }
+            }
+        }
+    }
+    101
+}
+
+/// Performs a full Ed25519-authenticated DNS handshake via `resolver`
 /// (filters out resolvers that pass tiny 5-byte probes but drop real handshake payloads).
 /// Automatically falls back across EDNS sizes `requested -> 512 -> 0 (no OPT)` for picky ISP DNS.
 #[allow(clippy::too_many_arguments)]
@@ -426,11 +496,12 @@ pub async fn verify_handshake_via(
             client_ephem: cli_pub,
             client_nonce: cli_nonce,
             max_down: req_down,
-            flags: FLAG_COMPRESS | FLAG_FEC,
+            flags: FLAG_COMPRESS | FLAG_FEC | FLAG_EXT_WINDOW,
         };
         let qid = (OsRng.next_u32() as u16).max(1);
         let pkt = build_query(qid, domain, &hello.encode(), carrier, enc, udp_sz, stealth)
             .map_err(|e| e.to_string())?;
+        let exp_qname = extract_query_qname(&pkt);
         let started = Instant::now();
         if let Err(e) = sock.send_to(&pkt, resolver).await {
             last_err = format!("send: {e}");
@@ -449,7 +520,7 @@ pub async fn verify_handshake_via(
             }
         };
         let rtt_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-        match parse_data_response_detailed(&buf[..n], qid, enc) {
+        match parse_data_response_verified(&buf[..n], qid, exp_qname.as_deref(), enc, false) {
             Ok(raw) => {
                 let ack = HelloAck::decode(&raw).map_err(|e| e.to_string())?;
                 if ack.session_id != sid {
@@ -644,7 +715,7 @@ pub async fn discover_live_resolvers_adaptive(
     let sem = Arc::new(Semaphore::new(MAX_GLOBAL_INFLIGHT_PROBES));
     let mut found: Vec<DiscoveredResolver> = Vec::new();
     let chunk_size = 32usize;
-    let fast_timeout = per_probe_timeout.min(Duration::from_millis(800));
+    let fast_timeout = per_probe_timeout.min(Duration::from_millis(1200));
 
     let probe_udp_wave = |addrs: Vec<SocketAddr>,
                           wave_carriers: Vec<Carrier>,
@@ -705,21 +776,36 @@ pub async fn discover_live_resolvers_adaptive(
                         carrier,
                         wave_stealth,
                         wave_edns,
-                        timeout.max(Duration::from_millis(1200)),
+                        timeout.max(Duration::from_millis(1800)),
                         p.as_ref(),
                     )
                     .await
                     {
-                        Ok((hs_rtt, eff_down, edns_used)) => Some(DiscoveredResolver {
-                            addr,
-                            carrier,
-                            rtt_ms: hs_rtt.max(10),
-                            max_udp_payload: eff_down,
-                            edns_used,
-                            stealth_needed: wave_stealth,
-                            use_tcp: false,
-                            verified: true,
-                        }),
+                        Ok((hs_rtt, eff_down, edns_used)) => {
+                            let max_qname = probe_qname_capacity(
+                                addr,
+                                &dom,
+                                enc,
+                                tag,
+                                carrier,
+                                wave_stealth,
+                                edns_used,
+                                timeout.max(Duration::from_millis(1200)),
+                                p.as_ref(),
+                            )
+                            .await;
+                            Some(DiscoveredResolver {
+                                addr,
+                                carrier,
+                                rtt_ms: hs_rtt.max(10),
+                                max_udp_payload: eff_down,
+                                max_qname,
+                                edns_used,
+                                stealth_needed: wave_stealth,
+                                use_tcp: false,
+                                verified: true,
+                            })
+                        }
                         Err(_) => None,
                     }
                 }));
@@ -799,6 +885,7 @@ pub async fn discover_live_resolvers_adaptive(
                             carrier,
                             rtt_ms: hs_rtt.max(10),
                             max_udp_payload: eff_down,
+                            max_qname: 253,
                             edns_used: 0,
                             stealth_needed: wave_stealth,
                             use_tcp: true,
@@ -1025,6 +1112,7 @@ pub async fn probe_resolvers_ex(
                     best_carrier: None,
                     best_rtt_ms: 0,
                     max_udp_payload: 0,
+                    max_qname: 0,
                     supports_compress: false,
                     supports_fec: false,
                     working_carriers: Vec::new(),
@@ -1046,6 +1134,7 @@ pub async fn probe_resolvers_ex(
                         best_carrier: None,
                         best_rtt_ms: 0,
                         max_udp_payload: 0,
+                        max_qname: 0,
                         supports_compress: false,
                         supports_fec: false,
                         working_carriers: Vec::new(),
@@ -1126,9 +1215,10 @@ pub async fn probe_resolvers_ex(
             let mut best = pick_best_carrier(&details);
             let reachable = !working_carriers.is_empty();
             let mut verified = false;
+            let mut max_qname = 101usize;
             let mut verify_err: Option<String> = None;
 
-            // Stage 2: confirm real Ed25519 HELLO -> HELLO_ACK works end-to-end!
+            // Stage 2: confirm real Ed25519 HELLO -> HELLO_ACK works end-to-end + measure real QNAME cap!
             if reachable && verify_hello && !cancel.load(Ordering::Relaxed) {
                 if let Some((ref bc, _)) = best {
                     if let Some(carrier) = Carrier::parse(bc) {
@@ -1141,15 +1231,27 @@ pub async fn probe_resolvers_ex(
                                 carrier,
                                 stealth,
                                 1232,
-                                timeout.max(Duration::from_millis(1400)),
+                                timeout.max(Duration::from_millis(1800)),
                                 protect.as_ref(),
                             )
                             .await
                             {
-                                Ok((hs_rtt, eff_udp, _edns_used)) => {
+                                Ok((hs_rtt, eff_udp, edns_used)) => {
                                     verified = true;
                                     max_udp = eff_udp;
                                     best = Some((bc.clone(), hs_rtt));
+                                    max_qname = probe_qname_capacity(
+                                        addr,
+                                        &domain,
+                                        enc,
+                                        tag,
+                                        carrier,
+                                        stealth,
+                                        edns_used,
+                                        timeout.max(Duration::from_millis(1200)),
+                                        protect.as_ref(),
+                                    )
+                                    .await;
                                 }
                                 Err(e) => {
                                     verify_err = Some(format!("handshake failed: {e}"));
@@ -1184,6 +1286,7 @@ pub async fn probe_resolvers_ex(
                 best_carrier: best.as_ref().map(|(c, _)| c.clone()),
                 best_rtt_ms: best.as_ref().map(|(_, r)| *r).unwrap_or(0),
                 max_udp_payload: max_udp,
+                max_qname: if verified { max_qname } else { 0 },
                 supports_compress,
                 supports_fec,
                 working_carriers,

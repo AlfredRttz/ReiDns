@@ -9,10 +9,10 @@ use reidns_proto::crypto::{
 use reidns_proto::fec::FecDecoder;
 use reidns_proto::frame::{
     decode_subframes, encode_data_header, encode_subframes, parse_data_header, DataPlaintext,
-    Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS, FLAG_FEC, INNER_HDR_LEN,
-    OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
+    Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS, FLAG_EXT_WINDOW, FLAG_FEC,
+    INNER_HDR_LEN, OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
 };
-use reidns_proto::wire::{build_query, parse_data_response, Carrier};
+use reidns_proto::wire::{build_query, parse_data_response, parse_data_response_verified, Carrier};
 use std::collections::HashMap;
 use std::env;
 use std::net::SocketAddr;
@@ -87,7 +87,7 @@ async fn run_carrier_bench(
         client_ephem: cli_pub,
         client_nonce: cli_nonce,
         max_down: 1232,
-        flags: FLAG_COMPRESS | FLAG_FEC,
+        flags: FLAG_COMPRESS | FLAG_FEC | FLAG_EXT_WINDOW,
     };
 
     // Handshake with retry
@@ -133,6 +133,8 @@ async fn run_carrier_bench(
     .map_err(|e| e.to_string())?;
     let allow_compress = ack.flags & FLAG_COMPRESS != 0;
     let allow_fec = ack.flags & FLAG_FEC != 0;
+    let ext_window = ack.flags & FLAG_EXT_WINDOW != 0;
+    let max_rwnd = if ext_window { 256usize } else { 60usize };
 
     let max_up = max_upstream_payload(domain, enc, false);
     let up_overhead = OUTER_DATA_HDR_LEN + AEAD_TAG_LEN + INNER_HDR_LEN;
@@ -147,7 +149,7 @@ async fn run_carrier_bench(
         *b = (rng_seed >> 33) as u8;
     }
 
-    let mut send_arq = SendTracker::new(allow_fec, 60);
+    let mut send_arq = SendTracker::new(allow_fec, max_rwnd);
     let mut recv_arq = RecvTracker::default();
     let mut replay = ReplayWindow::default();
     let mut fec_dec = FecDecoder::default();
@@ -191,7 +193,7 @@ async fn run_carrier_bench(
                 b
             } else if let Some(parity) = send_arq.pop_fec_parity(max_up_body) {
                 encode_subframes(&[parity])
-            } else if up_offset < total_bytes && send_arq.can_send(48) {
+            } else if up_offset < total_bytes && send_arq.can_send(max_rwnd as u16) {
                 let take = (total_bytes - up_offset).min(chunk_cap);
                 let data = payload[up_offset..up_offset + take].to_vec();
                 let off = up_offset as u32;
@@ -235,7 +237,7 @@ async fn run_carrier_bench(
             let pt = DataPlaintext {
                 ack_seq,
                 sack_bits,
-                rwnd: 64,
+                rwnd: max_rwnd as u16,
                 body,
             };
             let pt_wire = pt.encode(allow_compress);
@@ -275,7 +277,7 @@ async fn run_carrier_bench(
                 if rand_drop(loss_rate, &mut drop_seed) {
                     continue;
                 }
-                if let Ok(raw) = parse_data_response(&buf[..n], rid, enc) {
+                if let Ok(raw) = parse_data_response_verified(&buf[..n], rid, None, enc, ext_window) {
                     if let Ok((pt_type, rsid, rseq)) = parse_data_header(&raw) {
                         if pt_type == PKT_DATA && rsid == sid && replay.would_accept(rseq) {
                             if let Ok(pt_bytes) = aead_open(
@@ -288,13 +290,14 @@ async fn run_carrier_bench(
                                 replay.record(rseq);
                                 if let Ok(pt) = DataPlaintext::decode(&pt_bytes) {
                                     recv_arq.record(rseq);
-                                    send_arq.on_ack(pt.ack_seq, pt.sack_bits, Instant::now());
                                     if let Ok(frames) = decode_subframes(&pt.body) {
                                         let mut fec_tag = None;
+                                        let mut ack_ext = None;
                                         let mut normal = Vec::new();
                                         let mut parities = Vec::new();
                                         for f in frames {
                                             match f {
+                                                SubFrame::AckExt { words } => ack_ext = Some(words),
                                                 SubFrame::FecTag { group_id, shard_idx } => {
                                                     fec_tag = Some((group_id, shard_idx))
                                                 }
@@ -314,6 +317,12 @@ async fn run_carrier_bench(
                                                 other => normal.push(other),
                                             }
                                         }
+                                        send_arq.on_ack_ext(
+                                            pt.ack_seq,
+                                            pt.sack_bits,
+                                            ack_ext,
+                                            Instant::now(),
+                                        );
                                         if let Some((gid, sidx)) = fec_tag {
                                             let stripped = encode_subframes(&normal);
                                             fec_dec.insert_data(gid, sidx, &stripped);
@@ -369,10 +378,18 @@ async fn run_carrier_bench(
 
     if received.len() < total_bytes {
         return Err(format!(
-            "carrier {} timed out: got {}/{} bytes (retransmits={}, fec_rec={})",
+            "carrier {} timed out: got {}/{} bytes (up={}/{}, fin={}, in_flight={}, srtt={}ms, loss={:.2}, hrecv={}, reasm={}, rt={}, fec_rec={})",
             carrier.as_str(),
             received.len(),
             total_bytes,
+            up_offset,
+            total_bytes,
+            fin_sent,
+            send_arq.in_flight.len(),
+            send_arq.srtt.as_millis(),
+            send_arq.loss_ewma,
+            recv_arq.highest_recv,
+            reasm.next_offset(),
             send_arq.retransmits,
             fec_rec_count
         ));

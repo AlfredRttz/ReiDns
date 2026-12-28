@@ -9,8 +9,8 @@ use reidns_proto::crypto::{
 use reidns_proto::fec::FecDecoder;
 use reidns_proto::frame::{
     decode_subframes, encode_data_header, encode_subframes, lz4_max_pack_len, parse_data_header,
-    DataPlaintext, Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS, FLAG_FEC, INNER_HDR_LEN,
-    OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
+    DataPlaintext, Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS, FLAG_EXT_WINDOW,
+    FLAG_FEC, INNER_HDR_LEN, OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -19,11 +19,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{oneshot, Mutex, Notify};
 
-const STREAM_RX_BUF_CAP: usize = 512 * 1024;
-const STREAM_IN_BUF_CAP: usize = 1024 * 1024;
-const MAX_RWND_PKTS: u16 = 60;
+const STREAM_RX_BUF_CAP: usize = 2 * 1024 * 1024;
+const STREAM_IN_BUF_CAP: usize = 2 * 1024 * 1024;
+const LEGACY_RWND_PKTS: u16 = 60;
+const EXT_RWND_PKTS: u16 = 256;
+const MAX_HELD_POLLS: usize = 128;
 
 #[derive(Default)]
 pub struct ServerStats {
@@ -117,20 +119,51 @@ struct SessionInner {
     fec_dec: FecDecoder,
     allow_compress: bool,
     allow_fec: bool,
+    ext_window: bool,
+    max_rwnd: u16,
     max_down: usize,
     peer_rwnd: u16,
     last_seen: Instant,
     streams: HashMap<u16, UpstreamStream>,
     ready_ring: VecDeque<u16>,
     ctrl_queue: VecDeque<SubFrame>,
+    /// FIFO queue of parked empty polls released oldest-first ONLY when outbound work exists.
+    held_polls: VecDeque<oneshot::Sender<()>>,
     closed: bool,
     need_ack: bool,
+}
+
+impl SessionInner {
+    /// Wakes exactly `count` oldest parked polls (FIFO ordering prevents empty-reply stampedes!).
+    fn wake_held(&mut self, mut count: usize) {
+        while count > 0 {
+            let Some(tx) = self.held_polls.pop_front() else {
+                break;
+            };
+            if tx.send(()).is_ok() {
+                count -= 1;
+            }
+        }
+    }
+
+    fn wake_all_held(&mut self) {
+        while let Some(tx) = self.held_polls.pop_front() {
+            let _ = tx.send(());
+        }
+    }
+
+    fn has_work_locked(&self) -> bool {
+        !self.ctrl_queue.is_empty()
+            || !self.ready_ring.is_empty()
+            || self.need_ack
+            || self.send_arq.has_retransmit_ready(Instant::now())
+    }
 }
 
 pub struct Session {
     pub id: u32,
     inner: Mutex<SessionInner>,
-    pub notify: Arc<Notify>,
+    ext_window_flag: bool,
     pub closing: AtomicBool,
     stats: Arc<ServerStats>,
     cfg: Arc<ServerConfig>,
@@ -150,6 +183,8 @@ impl Session {
 
         let allow_compress = cfg.enable_compression && (hello.flags & FLAG_COMPRESS != 0);
         let allow_fec = cfg.enable_fec && (hello.flags & FLAG_FEC != 0);
+        let ext_window = hello.flags & FLAG_EXT_WINDOW != 0;
+        let max_rwnd = if ext_window { EXT_RWND_PKTS } else { LEGACY_RWND_PKTS };
         // Allow up to 4096B for TCP/53 framing; UDP replies are still capped by `max_udp_payload` per query.
         let max_down = (hello.max_down as usize).clamp(128, (cfg.max_udp_payload as usize).max(4096));
         let mut ack_flags = 0u8;
@@ -158,6 +193,9 @@ impl Session {
         }
         if allow_fec {
             ack_flags |= FLAG_FEC;
+        }
+        if ext_window {
+            ack_flags |= FLAG_EXT_WINDOW;
         }
 
         let keys = derive_session_keys(
@@ -197,24 +235,32 @@ impl Session {
                 cached_hello_ack,
                 replay: ReplayWindow::default(),
                 recv_arq: RecvTracker::default(),
-                send_arq: SendTracker::new(allow_fec, MAX_RWND_PKTS as usize),
+                send_arq: SendTracker::new(allow_fec, max_rwnd as usize),
                 fec_dec: FecDecoder::default(),
                 allow_compress,
                 allow_fec,
+                ext_window,
+                max_rwnd,
                 max_down,
-                peer_rwnd: MAX_RWND_PKTS,
+                peer_rwnd: max_rwnd,
                 last_seen: Instant::now(),
                 streams: HashMap::new(),
                 ready_ring: VecDeque::new(),
                 ctrl_queue: VecDeque::new(),
+                held_polls: VecDeque::new(),
                 closed: false,
                 need_ack: false,
             }),
-            notify: Arc::new(Notify::new()),
+            ext_window_flag: ext_window,
             closing: AtomicBool::new(false),
             stats,
             cfg,
         }))
+    }
+
+    #[inline]
+    pub fn uses_ext_window(&self) -> bool {
+        self.ext_window_flag
     }
 
     pub async fn match_hello_retry(&self, hello_raw: &[u8]) -> Option<HelloAck> {
@@ -247,10 +293,10 @@ impl Session {
         }
         guard.ready_ring.clear();
         guard.ctrl_queue.clear();
+        guard.wake_all_held();
         if count > 0 {
             self.stats.dec_streams(count);
         }
-        self.notify.notify_waiters();
     }
 
     /// Processes a client `DATA` or `CLOSE` packet, dispatches sub-frames, and returns whether
@@ -277,7 +323,6 @@ impl Session {
             guard.replay.record(seq);
             let pt = DataPlaintext::decode(&pt_bytes).map_err(|_| ())?;
             guard.recv_arq.record(seq);
-            guard.send_arq.on_ack(pt.ack_seq, pt.sack_bits, now);
             guard.peer_rwnd = pt.rwnd.max(4);
             guard.last_seen = now;
             if pkt_type == PKT_CLOSE {
@@ -299,9 +344,25 @@ impl Session {
         }
 
         let frames = decode_subframes(&plaintext.body).map_err(|_| ())?;
-        if frames.is_empty() {
+        // Extract optional extended 256-bit SACK bitmap before processing ACKs.
+        let mut ack_ext: Option<[u64; 3]> = None;
+        let mut non_ack_frames = Vec::with_capacity(frames.len());
+        for f in frames {
+            match f {
+                SubFrame::AckExt { words } => ack_ext = Some(words),
+                other => non_ack_frames.push(other),
+            }
+        }
+        {
+            let mut guard = self.inner.lock().await;
+            guard
+                .send_arq
+                .on_ack_ext(plaintext.ack_seq, plaintext.sack_bits, ack_ext, now);
+        }
+        if non_ack_frames.is_empty() {
             return Ok(false);
         }
+        let frames = non_ack_frames;
 
         // Separate FEC metadata from payload sub-frames for erasure recovery.
         let mut fec_tag: Option<(u16, u8)> = None;
@@ -384,7 +445,7 @@ impl Session {
                         }
                     } else if guard.streams.len() >= self.cfg.max_streams_per_session {
                         guard.ctrl_queue.push_back(SubFrame::StreamRst { stream_id });
-                        self.notify.notify_one();
+                        guard.wake_held(1);
                         None
                     } else {
                         let st = UpstreamStream::new(true);
@@ -478,10 +539,13 @@ impl Session {
                     ts_us,
                     rx_len: pad_len,
                 });
-                self.notify.notify_one();
+                guard.wake_held(1);
                 true
             }
-            SubFrame::Pong { .. } | SubFrame::FecTag { .. } | SubFrame::FecParity { .. } => false,
+            SubFrame::Pong { .. }
+            | SubFrame::FecTag { .. }
+            | SubFrame::FecParity { .. }
+            | SubFrame::AckExt { .. } => false,
         }
     }
 
@@ -492,7 +556,7 @@ impl Session {
             st.closed_in_arq = true;
             guard.ready_ring.push_back(stream_id);
         }
-        self.notify.notify_one();
+        guard.wake_held(1);
     }
 
     async fn push_downstream(&self, stream_id: u16, data: &[u8]) -> bool {
@@ -508,23 +572,18 @@ impl Session {
                 let was_empty = st.tx_buf.is_empty();
                 st.tx_buf.extend(data);
                 let queued_total = st.tx_buf.len();
-                let ring_len = guard.ready_ring.len();
                 if was_empty {
                     guard.ready_ring.push_back(stream_id);
                 }
-                drop(guard);
-                // Wake ALL sleeping poll queries when a burst arrives so full DNS replies fly in parallel!
-                if queued_total > 900 || ring_len > 1 {
-                    self.notify.notify_waiters();
-                } else {
-                    self.notify.notify_one();
-                }
+                // Wake EXACTLY as many FIFO-parked polls as packets queued (zero wasted empty replies!).
+                let est_pkt = guard.max_down.saturating_sub(64).max(400);
+                let need = ((queued_total + est_pkt - 1) / est_pkt).clamp(1, 32);
+                guard.wake_held(need);
                 return true;
             }
+            guard.wake_all_held();
             drop(guard);
-            // Backpressure: wait briefly for client polls to drain this stream.
-            self.notify.notify_waiters();
-            tokio::time::sleep(Duration::from_millis(4)).await;
+            tokio::time::sleep(Duration::from_millis(3)).await;
         }
     }
 
@@ -534,27 +593,39 @@ impl Session {
             st.tx_fin_pending = true;
             st.tx_fin_offset = st.tx_offset.saturating_add(st.tx_buf.len() as u32);
             guard.ready_ring.push_back(stream_id);
-            self.notify.notify_one();
+            guard.wake_held(1);
         }
     }
 
-    async fn has_outbound_work(&self) -> bool {
-        let guard = self.inner.lock().await;
-        !guard.ctrl_queue.is_empty()
-            || !guard.ready_ring.is_empty()
-            || guard.need_ack
-            || guard.send_arq.has_retransmit_ready(Instant::now())
-    }
-
     /// Packs a single encrypted response packet fitting within `max_carrier_payload`,
-    /// waiting up to `hold_dur` on `notify` if currently idle.
+    /// parking empty polls FIFO oldest-first up to `hold_dur` so bursts leave immediately
+    /// without waking idle polls unnecessarily.
     pub async fn build_response_packet(
         &self,
         max_carrier_payload: usize,
         hold_dur: Duration,
     ) -> Option<Vec<u8>> {
-        if !hold_dur.is_zero() && !self.has_outbound_work().await {
-            let _ = tokio::time::timeout(hold_dur, self.notify.notified()).await;
+        if !hold_dur.is_zero() {
+            let rx_opt = {
+                let mut guard = self.inner.lock().await;
+                if guard.closed {
+                    return None;
+                }
+                if guard.has_work_locked() {
+                    None
+                } else {
+                    if guard.held_polls.len() >= MAX_HELD_POLLS {
+                        // Release oldest poll before exceeding cap so newer polls stay parked.
+                        guard.wake_held(1);
+                    }
+                    let (tx, rx) = oneshot::channel();
+                    guard.held_polls.push_back(tx);
+                    Some(rx)
+                }
+            };
+            if let Some(rx) = rx_opt {
+                let _ = tokio::time::timeout(hold_dur, rx).await;
+            }
         }
 
         let mut guard = self.inner.lock().await;
@@ -571,15 +642,26 @@ impl Session {
         guard.send_arq.gc_exhausted();
 
         let (ack_seq, sack_bits) = guard.recv_arq.ack_state();
-        let rwnd = MAX_RWND_PKTS;
+        let rwnd = guard.max_rwnd;
 
         // Priority 1: retransmit an unacked/SACK-missed packet (with fresh outer seq/nonce).
         if let Some(rt) = guard.send_arq.pop_retransmit(now) {
+            // Attach a fresh AckExt ONLY on the wire copy (never stored inside rt.body / in_flight!).
+            let mut rt_wire_body = rt.body.clone();
+            if guard.ext_window && guard.recv_arq.has_ext_gaps() && rt_wire_body.len() + 25 <= max_body {
+                let mut tmp = Vec::with_capacity(25 + rt_wire_body.len());
+                SubFrame::AckExt {
+                    words: guard.recv_arq.ack_ext(),
+                }
+                .encode_into(&mut tmp);
+                tmp.extend_from_slice(&rt_wire_body);
+                rt_wire_body = tmp;
+            }
             let pt_raw = DataPlaintext {
                 ack_seq,
                 sack_bits,
                 rwnd,
-                body: rt.body.clone(),
+                body: rt_wire_body,
             };
             let pt_wire = pt_raw.encode(guard.allow_compress);
             if pt_wire.len() <= max_total - OUTER_DATA_HDR_LEN - reidns_proto::crypto::AEAD_TAG_LEN {
@@ -607,7 +689,17 @@ impl Session {
         let mut frames = Vec::new();
         let mut used = 0usize;
 
-        // Priority 2: control frames (Pong, StreamRst).
+        // Priority 2: ephemeral extended 256-bit SACK (never stored in in_flight or FEC so it cannot go stale!).
+        let ack_ext_wire = if guard.ext_window && guard.recv_arq.has_ext_gaps() && used + 25 <= max_body {
+            used += 25;
+            Some(SubFrame::AckExt {
+                words: guard.recv_arq.ack_ext(),
+            })
+        } else {
+            None
+        };
+
+        // Priority 3: control frames (Pong, StreamRst).
         while let Some(front) = guard.ctrl_queue.front() {
             let need = front.encoded_len();
             if used + need > max_body {
@@ -726,15 +818,24 @@ impl Session {
             guard.closed = true;
             return None;
         }
-        let body = encode_subframes(&frames);
+        let reliable_body = encode_subframes(&frames);
         let seq = guard.send_arq.alloc_seq();
         if let Some(fec_raw) = raw_for_fec {
             guard.send_arq.push_fec_data(&fec_raw);
         }
         if track_reliable {
-            guard.send_arq.record_sent(seq, body.clone(), now);
+            guard.send_arq.record_sent(seq, reliable_body.clone(), now);
         }
         guard.need_ack = false;
+
+        let body = if let Some(ext_f) = ack_ext_wire {
+            let mut wire = Vec::with_capacity(25 + reliable_body.len());
+            ext_f.encode_into(&mut wire);
+            wire.extend_from_slice(&reliable_body);
+            wire
+        } else {
+            reliable_body
+        };
 
         let hdr = encode_data_header(PKT_DATA, self.id, seq);
         let pt = DataPlaintext {
@@ -863,7 +964,7 @@ async fn run_upstream_stream(
         }
     });
 
-    let mut buf = vec![0u8; 32768];
+    let mut buf = vec![0u8; 65536];
     loop {
         if sess.closing.load(Ordering::Relaxed) {
             break;

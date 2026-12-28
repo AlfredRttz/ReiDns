@@ -492,6 +492,9 @@ fun ResolversScreen(
                                     )
                                 }
                                 SignalBadge("${r.maxUdpPayload}B", SignalColors.TextMuted)
+                                if (r.maxQname > 0) {
+                                    SignalBadge("Q${r.maxQname}", if (r.maxQname >= 200) SignalColors.Coffee else SignalColors.Amber)
+                                }
                             }
                         } else {
                             Text(

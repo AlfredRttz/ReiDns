@@ -15,13 +15,14 @@ pub struct InFlight {
     pub retries: u8,
 }
 
-/// Receiver-side packet tracker anchored at `highest_recv` with a 64-bit SACK bitmap
-/// (`bit i` = `highest_recv - i` received). Unlike a cumulative-from-0 ACK, rekeying a
-/// lost packet to a fresh monotonic outer `seq` never deadlocks the ACK window.
-#[derive(Debug, Default)]
+/// Receiver-side packet tracker anchored at `highest_recv` with a 256-bit SACK bitmap
+/// (`words[0]` = `highest_recv - 0..63`, `words[1..4]` = `highest_recv - 64..255` via optional
+/// `SubFrame::AckExt` when `FLAG_EXT_WINDOW` is negotiated).
+/// Fully backwards-compatible with 64-bit SACK peers.
+#[derive(Debug, Clone, Default)]
 pub struct RecvTracker {
     pub highest_recv: u32,
-    bitmap: u64,
+    words: [u64; 4],
 }
 
 impl RecvTracker {
@@ -32,33 +33,56 @@ impl RecvTracker {
         }
         if self.highest_recv == 0 {
             self.highest_recv = seq;
-            self.bitmap = 1;
+            self.words = [1, 0, 0, 0];
             return true;
         }
         if seq > self.highest_recv {
             let shift = seq - self.highest_recv;
-            self.bitmap = if shift >= 64 {
-                1
+            if shift >= 256 {
+                self.words = [1, 0, 0, 0];
             } else {
-                (self.bitmap << shift) | 1
-            };
+                let wshift = (shift / 64) as usize;
+                let bshift = shift % 64;
+                let mut next = [0u64; 4];
+                for i in wshift..4 {
+                    let mut v = self.words[i - wshift] << bshift;
+                    if bshift > 0 && i > wshift {
+                        v |= self.words[i - wshift - 1] >> (64 - bshift);
+                    }
+                    next[i] = v;
+                }
+                next[0] |= 1;
+                self.words = next;
+            }
             self.highest_recv = seq;
             return true;
         }
         let diff = self.highest_recv - seq;
-        if diff >= 64 {
+        if diff >= 256 {
             return false;
         }
-        let mask = 1u64 << diff;
-        if self.bitmap & mask != 0 {
+        let w = (diff / 64) as usize;
+        let b = diff % 64;
+        let mask = 1u64 << b;
+        if self.words[w] & mask != 0 {
             return false;
         }
-        self.bitmap |= mask;
+        self.words[w] |= mask;
         true
     }
 
     pub fn ack_state(&self) -> (u32, u64) {
-        (self.highest_recv, self.bitmap)
+        (self.highest_recv, self.words[0])
+    }
+
+    pub fn ack_ext(&self) -> [u64; 3] {
+        [self.words[1], self.words[2], self.words[3]]
+    }
+
+    /// True only when packets in `64..255` behind `highest_recv` have non-trivial SACK bits
+    /// (avoids emitting `SubFrame::AckExt` when the window is clean/contiguous!).
+    pub fn has_ext_gaps(&self) -> bool {
+        self.highest_recv > 64 && self.words[1..4].iter().any(|&w| w != u64::MAX && w != 0)
     }
 }
 
@@ -147,6 +171,17 @@ impl SendTracker {
 
     /// Processes peer `(ack_seq, sack_bits)` anchored at `ack_seq` (`bit i` = `ack_seq - i`).
     pub fn on_ack(&mut self, ack_seq: u32, sack_bits: u64, now: Instant) {
+        self.on_ack_ext(ack_seq, sack_bits, None, now);
+    }
+
+    /// Processes full 256-bit SACK state when `sack_ext` (`AckExt` covering offsets `64..255`) is supplied.
+    pub fn on_ack_ext(
+        &mut self,
+        ack_seq: u32,
+        sack_lo: u64,
+        sack_ext: Option<[u64; 3]>,
+        now: Instant,
+    ) {
         if ack_seq == 0 {
             return;
         }
@@ -154,7 +189,20 @@ impl SendTracker {
         for (&seq, _) in &self.in_flight {
             if seq <= ack_seq {
                 let diff = ack_seq - seq;
-                if diff < 64 && (sack_bits & (1u64 << diff)) != 0 {
+                let hit = if diff < 64 {
+                    (sack_lo & (1u64 << diff)) != 0
+                } else if diff < 256 {
+                    if let Some(ext) = sack_ext {
+                        let w = ((diff - 64) / 64) as usize;
+                        let b = (diff - 64) % 64;
+                        (ext[w] & (1u64 << b)) != 0
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if hit {
                     acked.push(seq);
                 }
             } else {
@@ -191,30 +239,29 @@ impl SendTracker {
         self.rttvar = Duration::from_secs_f32(new_vr.clamp(0.005, 1.0));
     }
 
-    /// Returns true if any in-flight packet is ready for fast or RTO retransmission.
+    /// Returns true if any in-flight packet is ready for RACK-style fast or RTO retransmission.
     pub fn has_retransmit_ready(&self, now: Instant) -> bool {
         let rto = self.rto();
         let highest_acked = self.highest_acked;
-        let min_fast_age = self.srtt.mul_f32(1.60).max(Duration::from_millis(120));
+        // RACK threshold inspired by Soar (9/8 SRTT) + Slipstream: tolerate mild reordering without stalling.
+        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(90));
         self.in_flight.iter().any(|(&seq, pkt)| {
             let age = now.saturating_duration_since(pkt.sent_at);
-            let ack_gap = highest_acked >= seq.saturating_add(5) && age >= min_fast_age;
+            let ack_gap = highest_acked >= seq.saturating_add(4) && age >= min_fast_age;
             let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
             let timed_out = age >= rto.mul_f32(cap_backoff);
             ack_gap || timed_out
         })
     }
 
-    /// Returns the oldest packet requiring retransmission (either RTO expired or confirmed SACK gap).
-    /// Tuned for multi-resolver striping so mild heterogeneous RTT never causes false loss spikes.
+    /// Returns the oldest packet requiring retransmission (RACK-style time+gap check or RTO expiry).
     pub fn pop_retransmit(&mut self, now: Instant) -> Option<InFlight> {
         let rto = self.rto();
         let highest_acked = self.highest_acked;
-        let min_fast_age = self.srtt.mul_f32(1.60).max(Duration::from_millis(120));
+        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(90));
         let candidate = self.in_flight.iter().find_map(|(&seq, pkt)| {
             let age = now.saturating_duration_since(pkt.sent_at);
-            // Only fast-retransmit after 5+ newer packets were actually ACKed and age exceeds 1.6x SRTT.
-            let ack_gap = highest_acked >= seq.saturating_add(5) && age >= min_fast_age;
+            let ack_gap = highest_acked >= seq.saturating_add(4) && age >= min_fast_age;
             let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
             let timed_out = age >= rto.mul_f32(cap_backoff);
             if ack_gap || timed_out {

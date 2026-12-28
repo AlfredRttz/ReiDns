@@ -35,6 +35,14 @@ pub struct ClientConfig {
     pub candidate_resolvers: Vec<String>,
     /// Phone's current network DNS servers (discovered locally, tried first during auto-discovery).
     pub system_dns: Vec<String>,
+    /// Previously verified working resolvers persisted locally for instant reconnects.
+    pub cached_resolvers: Vec<String>,
+    /// Starting safe DNS QNAME length (101 chars works across restrictive Iranian resolvers).
+    pub safe_qname: usize,
+    /// Maximum DNS QNAME length probed upward automatically (up to RFC 1035 limit 253).
+    pub max_qname: usize,
+    /// Conservative Iran-safe preset: locks QNAME=101, max_answer=512, stealth labels=true.
+    pub iran_safe: bool,
     /// Automatically scan candidate list to find handshake-verified live resolvers on connect/failure.
     pub auto_discover: bool,
     /// Carrier override (`"auto"` or `"txt"|"null"|"svcb"|"https"|"cname"|"aaaa"|"a"`).
@@ -81,12 +89,16 @@ impl Default for ClientConfig {
             resolvers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
             candidate_resolvers: Vec::new(),
             system_dns: Vec::new(),
+            cached_resolvers: Vec::new(),
+            safe_qname: 101,
+            max_qname: 253,
+            iran_safe: false,
             auto_discover: true,
             carrier: String::new(),
             encoding: String::new(),
             mode: String::new(),
-            pipeline: 32,
-            idle_poll_ms: 300,
+            pipeline: 48,
+            idle_poll_ms: 500,
             enable_fec: true,
             enable_compression: true,
             tcp_dns: false,
@@ -108,8 +120,12 @@ pub struct ResolvedProfile {
     pub uri: ClientUri,
     pub pubkey_tag: [u8; 4],
     pub system_dns: Vec<SocketAddr>,
+    pub cached_resolvers: Vec<SocketAddr>,
     pub resolvers: Vec<SocketAddr>,
     pub candidate_resolvers: Vec<SocketAddr>,
+    pub safe_qname: usize,
+    pub max_qname: usize,
+    pub iran_safe: bool,
     pub auto_discover: bool,
     pub carrier: Option<Carrier>,
     pub encoding: LabelEncoding,
@@ -139,6 +155,18 @@ impl ClientConfig {
                 }
             }
         }
+        let mut cached_resolvers = Vec::new();
+        for raw in &self.cached_resolvers {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(sa) = parse_resolver_addr(trimmed) {
+                if !cached_resolvers.contains(&sa) {
+                    cached_resolvers.push(sa);
+                }
+            }
+        }
         let mut resolvers = Vec::new();
         for raw in &self.resolvers {
             let trimmed = raw.trim();
@@ -151,11 +179,12 @@ impl ClientConfig {
                 }
             }
         }
-        // Build deduplicated candidate list: system_dns first, then resolvers, then imported file pool.
+        // Build deduplicated candidate list: cached first, system_dns next, resolvers, then imported pool.
         let mut candidate_resolvers = Vec::new();
         for raw in self
-            .system_dns
+            .cached_resolvers
             .iter()
+            .chain(self.system_dns.iter())
             .chain(self.resolvers.iter())
             .chain(self.candidate_resolvers.iter())
         {
@@ -202,7 +231,22 @@ impl ClientConfig {
         } else {
             self.mode.trim().to_ascii_lowercase()
         };
-        let stealth = mode_raw == "stealth";
+        let stealth = self.iran_safe || mode_raw == "stealth";
+        let max_qname = if self.iran_safe {
+            101
+        } else {
+            self.max_qname.clamp(101, 253)
+        };
+        let safe_qname = if self.iran_safe {
+            101
+        } else {
+            self.safe_qname.clamp(101, max_qname)
+        };
+        let edns_cap = if self.iran_safe {
+            512
+        } else {
+            self.edns_udp_size.clamp(512, 4096)
+        };
 
         let tag_full = blake3::hash(&uri.pubkey);
         let mut pubkey_tag = [0u8; 4];
@@ -218,18 +262,22 @@ impl ClientConfig {
             uri,
             pubkey_tag,
             system_dns,
+            cached_resolvers,
             resolvers,
             candidate_resolvers,
+            safe_qname,
+            max_qname,
+            iran_safe: self.iran_safe,
             auto_discover: self.auto_discover,
             carrier,
             encoding,
             stealth,
-            pipeline: self.pipeline.clamp(1, 96),
+            pipeline: self.pipeline.clamp(1, 128),
             idle_poll_ms: self.idle_poll_ms.clamp(100, 5000),
             enable_fec: self.enable_fec,
             enable_compression: self.enable_compression,
             tcp_dns: self.tcp_dns,
-            edns_udp_size: self.edns_udp_size.clamp(512, 4096),
+            edns_udp_size: edns_cap,
             auto_reconnect: self.auto_reconnect,
             remote_dns,
         })

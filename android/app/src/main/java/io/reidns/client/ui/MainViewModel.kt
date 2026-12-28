@@ -16,6 +16,7 @@ import io.reidns.client.model.DEFAULT_PUBLIC_RESOLVERS
 import io.reidns.client.model.LogItem
 import io.reidns.client.model.ProbeProgress
 import io.reidns.client.model.ProbeResult
+import io.reidns.client.model.ResolverPoolEntry
 import io.reidns.client.model.SelfTestReport
 import io.reidns.client.model.ServerProfile
 import io.reidns.client.model.SpeedPreset
@@ -104,6 +105,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val certSha256: String = computeCertSha256(application)
 
     private var lastLogId = 0L
+    private var lastSavedGood = ""
     private var probeJob: Job? = null
 
     init {
@@ -113,6 +115,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     val statusRaw = ReiDnsNative.nativeGetStatusJson()
                     val t = parseTelemetry(statusRaw)
                     _telemetry.value = t
+                    if (t.isConnected && t.activeResolver.isNotBlank() && t.activeResolver != lastSavedGood) {
+                        lastSavedGood = t.activeResolver
+                        val merged = (listOf(t.activeResolver.removeSuffix(":53")) + repo.loadLastGoodResolvers()).distinct()
+                        repo.saveLastGoodResolvers(merged)
+                    }
                     _rxHistory.value = (_rxHistory.value.drop(1) + t.rxBps)
                     _txHistory.value = (_txHistory.value.drop(1) + t.txBps)
 
@@ -260,8 +267,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 pipeline = preset.pipeline,
                 idlePollMs = preset.idlePollMs,
                 ednsUdpSize = preset.ednsUdpSize,
-                enableFec = preset.enableFec
+                enableFec = preset.enableFec,
+                safeQname = preset.safeQname,
+                maxQname = preset.maxQname,
+                iranSafe = preset.iranSafe
             )
+        }
+    }
+
+    fun pinResolver(addr: String) {
+        if (ReiDnsNative.loaded && addr.isNotBlank()) {
+            ReiDnsNative.nativePinResolver(addr)
+        }
+    }
+
+    /** Fetches an HTTPS subscription link containing `reidns://` URI(s) or base64-encoded lines. */
+    fun importSubscription(rawUrl: String, onDone: (Result<Int>) -> Unit) {
+        val urlStr = rawUrl.trim()
+        if (!urlStr.startsWith("https://", ignoreCase = true) && !urlStr.startsWith("http://", ignoreCase = true)) {
+            onDone(Result.failure(IllegalArgumentException("Enter an http:// or https:// subscription URL")))
+            return
+        }
+        viewModelScope.launch(Dispatchers.IO) {
+            val result = runCatching {
+                val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", "ReiDns/0.6")
+                }
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw IllegalStateException("HTTP $code")
+                }
+                val body = conn.inputStream.bufferedReader().use { it.readText() }.trim()
+                val decoded = if (body.contains("reidns://")) {
+                    body
+                } else {
+                    runCatching {
+                        String(android.util.Base64.decode(body.replace("\\s".toRegex(), ""), android.util.Base64.DEFAULT))
+                    }.getOrDefault(body)
+                }
+                val uris = decoded.lineSequence()
+                    .map { it.trim() }
+                    .filter { it.startsWith("reidns://") }
+                    .distinct()
+                    .toList()
+                if (uris.isEmpty()) {
+                    throw IllegalArgumentException("No reidns:// links found in subscription")
+                }
+                var added = 0
+                for (u in uris) {
+                    if (importUri(u).isSuccess) added++
+                }
+                if (added == 0) {
+                    throw IllegalArgumentException("Subscription contained invalid reidns:// links")
+                }
+                added
+            }
+            withContext(Dispatchers.Main) { onDone(result) }
         }
     }
 
@@ -424,6 +488,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val activeList = verifiedIps.take(24)
                 _activeResolvers.value = activeList
                 repo.saveActiveResolvers(activeList)
+                repo.saveLastGoodResolvers(activeList)
             }
             _probeProgress.value = ProbeProgress(
                 running = false,
@@ -566,6 +631,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun parseTelemetry(raw: String): Telemetry = runCatching {
         val o = JSONObject(raw)
+        val entriesArr = o.optJSONArray("pool_entries") ?: JSONArray()
+        val poolEntries = buildList {
+            for (i in 0 until entriesArr.length()) {
+                val e = entriesArr.optJSONObject(i) ?: continue
+                add(
+                    ResolverPoolEntry(
+                        addr = e.optString("addr", ""),
+                        carrier = e.optString("carrier", ""),
+                        rttMs = e.optInt("rtt_ms", 0),
+                        lossPct = e.optDouble("loss_pct", 0.0),
+                        qnameCap = e.optInt("qname_cap", 101),
+                        maxDown = e.optInt("max_down", 1232),
+                        pacerMs = e.optInt("pacer_ms", 0),
+                        locked = e.optBoolean("locked", false),
+                        verified = e.optBoolean("verified", false),
+                        failures = e.optInt("failures", 0)
+                    )
+                )
+            }
+        }
         Telemetry(
             state = o.optString("state", "idle"),
             connectedSinceMs = o.optLong("connected_since_ms", 0L),
@@ -597,6 +682,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             candidateCount = o.optInt("candidate_count", 0),
             standbyResolvers = o.optInt("standby_resolvers", 0),
             transport = o.optString("transport", "UDP"),
+            extWindow = o.optBoolean("ext_window", false),
+            qnameCap = o.optInt("qname_cap", 101),
+            pacerMs = o.optInt("pacer_ms", 0),
+            timeoutStreak = o.optInt("timeout_streak", 0),
+            poolEntries = poolEntries,
             lastError = o.optString("last_error", "")
         )
     }.getOrDefault(Telemetry())
@@ -669,6 +759,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             bestCarrier = o.optString("best_carrier").takeIf { it.isNotBlank() && it != "null" },
                             bestRttMs = o.optInt("best_rtt_ms", 0),
                             maxUdpPayload = o.optInt("max_udp_payload", 0),
+                            maxQname = o.optInt("max_qname", 0),
                             supportsCompress = o.optBoolean("supports_compress", false),
                             supportsFec = o.optBoolean("supports_fec", false),
                             workingCarriers = wc,

@@ -100,7 +100,9 @@ fun SettingsScreen(
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 SpeedPreset.entries.forEach { preset ->
-                    val selected = settings.pipeline == preset.pipeline && settings.idlePollMs == preset.idlePollMs
+                    val selected = settings.pipeline == preset.pipeline &&
+                        settings.idlePollMs == preset.idlePollMs &&
+                        settings.iranSafe == preset.iranSafe
                     FilterChip(
                         selected = selected,
                         onClick = { onApplyPreset(preset) },
@@ -254,11 +256,11 @@ fun SettingsScreen(
                     value = pipeText,
                     onValueChange = {
                         pipeText = it
-                        it.toIntOrNull()?.takeIf { v -> v in 1..96 }?.let { v ->
+                        it.toIntOrNull()?.takeIf { v -> v in 1..128 }?.let { v ->
                             onUpdate { s -> s.copy(pipeline = v) }
                         }
                     },
-                    label = { Text("Pipeline (1-96)") },
+                    label = { Text("Pipeline (1-128)") },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     modifier = Modifier.weight(1f)
@@ -278,6 +280,21 @@ fun SettingsScreen(
                 )
             }
             Spacer(Modifier.height(8.dp))
+            Text(
+                text = "QNAME cap: ${settings.safeQname}..${settings.maxQname} chars (starts safe, scales up automatically)",
+                color = SignalColors.TextMuted,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            ToggleRow("Iran Safe Mode (Q101 · 512B · stealth)", settings.iranSafe) { v ->
+                onUpdate { s ->
+                    s.copy(
+                        iranSafe = v,
+                        maxQname = if (v) 101 else 253,
+                        ednsUdpSize = if (v) 512 else s.ednsUdpSize
+                    )
+                }
+            }
             ToggleRow("Adaptive Reed-Solomon FEC", settings.enableFec) { v ->
                 onUpdate { s -> s.copy(enableFec = v) }
             }

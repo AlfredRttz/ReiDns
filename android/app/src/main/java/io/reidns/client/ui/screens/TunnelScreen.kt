@@ -14,6 +14,7 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.HealthAndSafety
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
@@ -44,6 +46,7 @@ import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
@@ -102,6 +105,8 @@ fun TunnelScreen(
     onReconnect: () -> Unit,
     onRunHealthCheck: () -> Unit,
     onModeChange: (TunnelMode) -> Unit,
+    onApplyPreset: (SpeedPreset) -> Unit,
+    onPinResolver: (String) -> Unit,
     onOpenSettings: () -> Unit,
     onOpenSplitTunnel: () -> Unit,
     onOpenProfiles: () -> Unit,
@@ -138,7 +143,7 @@ fun TunnelScreen(
     }
 
     val activePreset = SpeedPreset.entries.firstOrNull {
-        it.pipeline == settings.pipeline && it.idlePollMs == settings.idlePollMs
+        it.pipeline == settings.pipeline && it.idlePollMs == settings.idlePollMs && it.iranSafe == settings.iranSafe
     }?.label ?: "P${settings.pipeline}"
 
     val pulse = rememberInfiniteTransition(label = "pulse")
@@ -236,6 +241,39 @@ fun TunnelScreen(
                         )
                     }
                 }
+            }
+        }
+
+        // Quick Speed & Iran-Safe Preset Strip
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            SpeedPreset.entries.forEach { preset ->
+                val selected = settings.pipeline == preset.pipeline &&
+                    settings.idlePollMs == preset.idlePollMs &&
+                    settings.iranSafe == preset.iranSafe
+                FilterChip(
+                    selected = selected,
+                    onClick = {
+                        onApplyPreset(preset)
+                        Toast.makeText(
+                            ctx,
+                            if (telemetry.isConnected) "${preset.label} saved — reconnect to apply" else "${preset.label} preset active",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    label = {
+                        Text(
+                            text = preset.label.uppercase(),
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium
+                        )
+                    }
+                )
             }
         }
 
@@ -358,12 +396,11 @@ fun TunnelScreen(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = if (telemetry.isConnected) {
-                        val bak = if (telemetry.standbyResolvers > 0) " (+${telemetry.standbyResolvers} bak)" else ""
-                        "$uptime  ·  ${telemetry.activeResolver.ifBlank { resolvers.firstOrNull().orEmpty() }}$bak"
+                        "LOCKED · $uptime · ${telemetry.activeResolver.ifBlank { resolvers.firstOrNull().orEmpty() }}"
                     } else if (telemetry.isBusy) {
                         "${stateLabel.lowercase().replaceFirstChar { it.uppercase() }} across $candidateCount candidate(s)…"
                     } else {
-                        "$candidateCount IPs ($candidateSourceName) · Auto-Adaptive"
+                        "$candidateCount IPs ($candidateSourceName) · Locked-Primary"
                     },
                     color = SignalColors.TextSecondary,
                     fontSize = 11.sp,
@@ -371,6 +408,137 @@ fun TunnelScreen(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
+            }
+            if (telemetry.isConnected) {
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (telemetry.activeCarrier.isNotBlank()) {
+                        SignalBadge(telemetry.activeCarrier.uppercase(), SignalColors.Ice)
+                    }
+                    SignalBadge("Q${telemetry.qnameCap}/${telemetry.effectiveMaxDown}B", SignalColors.Coffee)
+                    if (telemetry.extWindow) {
+                        SignalBadge("EXT-256", SignalColors.Coffee)
+                    }
+                    if (telemetry.transport.equals("TCP", ignoreCase = true)) {
+                        SignalBadge("TCP/53", SignalColors.Amber)
+                    }
+                    if (telemetry.pacerMs > 0) {
+                        SignalBadge("PACER ${telemetry.pacerMs}ms", SignalColors.Amber)
+                    }
+                    if (telemetry.standbyResolvers > 0) {
+                        SignalBadge("+${telemetry.standbyResolvers} BAK", SignalColors.TextMuted)
+                    }
+                    if (telemetry.timeoutStreak > 0) {
+                        SignalBadge("STRIKE ${telemetry.timeoutStreak}/6", SignalColors.Coral)
+                    }
+                }
+            }
+        }
+
+        // Live Resolver Pool Card (manual lock + confirmed-dead-only failover visibility)
+        if (telemetry.isConnected && telemetry.poolEntries.isNotEmpty()) {
+            val orderedPool = remember(telemetry.poolEntries) {
+                telemetry.poolEntries.sortedWith(
+                    compareBy({ !it.locked }, { !it.verified }, { if (it.rttMs > 0) it.rttMs else Int.MAX_VALUE })
+                )
+            }
+            BentoCard(modifier = Modifier.fillMaxWidth()) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = SignalColors.Coffee, modifier = Modifier.size(15.dp))
+                        Text(
+                            text = "LIVE POOL",
+                            color = SignalColors.TextMuted,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            letterSpacing = 0.7.sp
+                        )
+                    }
+                    Text(
+                        text = "${orderedPool.size} node(s) · dead-only switch",
+                        color = SignalColors.TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    orderedPool.forEach { entry ->
+                        Surface(
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (entry.locked) SignalColors.Coffee.copy(alpha = 0.12f) else SignalColors.Elevated,
+                            border = BorderStroke(
+                                1.dp,
+                                if (entry.locked) SignalColors.Coffee.copy(alpha = 0.55f) else SignalColors.Border
+                            )
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = entry.addr,
+                                            color = SignalColors.TextPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = if (entry.locked) FontWeight.Bold else FontWeight.Medium,
+                                            fontFamily = FontFamily.Monospace,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (entry.verified && !entry.locked) {
+                                            SignalBadge("BAK", SignalColors.Ice)
+                                        }
+                                    }
+                                    val pacerTxt = if (entry.pacerMs > 0) " · pacer ${entry.pacerMs}ms" else ""
+                                    val failTxt = if (entry.failures > 0) " · fail ${entry.failures}" else ""
+                                    Text(
+                                        text = "${entry.carrier.uppercase()} · ${if (entry.rttMs > 0) "${entry.rttMs}ms" else "—"} · Q${entry.qnameCap}/${entry.maxDown}B · ${String.format("%.0f%%", entry.lossPct)}$pacerTxt$failTxt",
+                                        color = SignalColors.TextSecondary,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (entry.locked) {
+                                    SignalBadge("LOCKED", SignalColors.Coffee)
+                                } else {
+                                    OutlinedButton(
+                                        onClick = {
+                                            onPinResolver(entry.addr)
+                                            Toast.makeText(ctx, "Locked ${entry.addr}", Toast.LENGTH_SHORT).show()
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        border = BorderStroke(1.dp, SignalColors.Coffee.copy(alpha = 0.55f))
+                                    ) {
+                                        Icon(Icons.Rounded.Lock, contentDescription = null, tint = SignalColors.Coffee, modifier = Modifier.size(13.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text("Lock", color = SignalColors.Coffee, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 

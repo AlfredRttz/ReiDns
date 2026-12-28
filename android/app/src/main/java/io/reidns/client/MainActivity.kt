@@ -254,6 +254,8 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                         onReconnect = vm::reconnectTunnel,
                         onRunHealthCheck = vm::runSelfTest,
                         onModeChange = { mode -> vm.updateSettings { it.copy(tunnelMode = mode) } },
+                        onApplyPreset = vm::applyPreset,
+                        onPinResolver = vm::pinResolver,
                         onOpenSettings = { subPage = SubPage.SETTINGS },
                         onOpenSplitTunnel = {
                             splitBackTarget = SubPage.NONE
@@ -271,6 +273,7 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
                         candidateSourceName = candidateSourceName,
                         onSelect = vm::selectProfile,
                         onImportUri = vm::importUri,
+                        onImportSubscription = vm::importSubscription,
                         onImportResolversFile = { resolverFilePicker.launch(arrayOf("text/*", "*/*")) },
                         onDuplicate = vm::duplicateProfile,
                         onSaveManual = vm::saveProfileManual,

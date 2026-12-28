@@ -18,13 +18,29 @@ enum class SpeedPreset(
     val idlePollMs: Int,
     val ednsUdpSize: Int,
     val enableFec: Boolean,
+    val safeQname: Int,
+    val maxQname: Int,
+    val iranSafe: Boolean,
     val desc: String
 ) {
-    ECO("eco", "Eco", 16, 500, 1232, true, "Low battery & quiet"),
-    BALANCED("balanced", "Balanced", 32, 300, 1232, true, "Best daily mix"),
-    TURBO("turbo", "Turbo", 48, 200, 1232, true, "High multipath speed"),
-    MAX("max", "Max", 96, 120, 1232, true, "Maximum pool throughput")
+    ECO("eco", "Eco", 16, 600, 1232, true, 101, 253, false, "Low battery & quiet"),
+    BALANCED("balanced", "Balanced", 48, 500, 1232, true, 101, 253, false, "Fast daily adaptive"),
+    YOUTUBE("youtube", "YouTube Max", 128, 450, 1232, true, 101, 253, false, "256-window streaming"),
+    IRAN_SAFE("iran_safe", "Iran Safe", 24, 600, 512, true, 101, 101, true, "Q101 + 512B + stealth")
 }
+
+data class ResolverPoolEntry(
+    val addr: String,
+    val carrier: String,
+    val rttMs: Int,
+    val lossPct: Double,
+    val qnameCap: Int,
+    val maxDown: Int,
+    val pacerMs: Int,
+    val locked: Boolean,
+    val verified: Boolean,
+    val failures: Int
+)
 
 data class ServerProfile(
     val id: String,
@@ -45,12 +61,15 @@ data class AppSettings(
     val carrierOverride: String = "",
     val encodingOverride: String = "",
     val modeOverride: String = "",
-    val pipeline: Int = 32,
-    val idlePollMs: Int = 300,
+    val pipeline: Int = 48,
+    val idlePollMs: Int = 500,
     val enableFec: Boolean = true,
     val enableCompression: Boolean = true,
     val tcpDns: Boolean = false,
     val ednsUdpSize: Int = 1232,
+    val safeQname: Int = 101,
+    val maxQname: Int = 253,
+    val iranSafe: Boolean = false,
     val autoReconnect: Boolean = true,
     val autoDiscover: Boolean = true,
     val remoteDns: String = "1.1.1.1:53",
@@ -94,6 +113,11 @@ data class Telemetry(
     val candidateCount: Int = 0,
     val standbyResolvers: Int = 0,
     val transport: String = "UDP",
+    val extWindow: Boolean = false,
+    val qnameCap: Int = 101,
+    val pacerMs: Int = 0,
+    val timeoutStreak: Int = 0,
+    val poolEntries: List<ResolverPoolEntry> = emptyList(),
     val lastError: String = ""
 ) {
     val isConnected: Boolean get() = state == "connected"
@@ -140,6 +164,7 @@ data class ProbeResult(
     val bestCarrier: String?,
     val bestRttMs: Int,
     val maxUdpPayload: Int,
+    val maxQname: Int = 0,
     val supportsCompress: Boolean,
     val supportsFec: Boolean,
     val workingCarriers: List<String>,

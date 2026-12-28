@@ -320,6 +320,14 @@ pub fn write_name(out: &mut Vec<u8>, name: &str) {
     out.push(0);
 }
 
+/// Extracts the lowercased question name from an encoded DNS query packet (used for anti-poisoning checks).
+pub fn extract_query_qname(pkt: &[u8]) -> Option<String> {
+    if pkt.len() < 13 {
+        return None;
+    }
+    parse_name(pkt, 12).ok().map(|(n, _)| n)
+}
+
 /// Encodes a client DNS query carrying `payload` encoded under `base_domain`.
 pub fn build_query(
     id: u16,
@@ -394,12 +402,15 @@ pub fn build_error_response(query: &DnsQuery, rcode: u8) -> Vec<u8> {
 }
 
 /// Encodes a tunnel payload into a DNS response matching `carrier`.
-pub fn build_data_response(
+/// When `indexed_addrs` is true (negotiated via `FLAG_EXT_WINDOW`), `AAAA`/`A` prepend a
+/// 1-byte chunk index per record so recursive DNS RRset shuffling/dedup cannot corrupt payloads.
+pub fn build_data_response_indexed(
     query: &DnsQuery,
     carrier: Carrier,
     payload: &[u8],
     enc: LabelEncoding,
     server_udp_size: u16,
+    indexed_addrs: bool,
 ) -> Result<Vec<u8>> {
     let ar = if query.has_edns { 1 } else { 0 };
     let mut pkt = Vec::with_capacity(query.raw_question.len() + payload.len() + 64);
@@ -474,16 +485,22 @@ pub fn build_data_response(
             let mut framed = Vec::with_capacity(payload.len() + 2);
             framed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
             framed.extend_from_slice(payload);
-            let rrs = (framed.len() + 15) / 16;
+            let step = if indexed_addrs { 15 } else { 16 };
+            let rrs = (framed.len() + step - 1) / step;
             push_header(&mut pkt, query, RCODE_NOERROR, rrs as u16, ar);
-            for chunk in framed.chunks(16) {
+            for (ci, chunk) in framed.chunks(step).enumerate() {
                 pkt.extend_from_slice(&[0xC0, 0x0C]);
                 pkt.extend_from_slice(&QTYPE_AAAA.to_be_bytes());
                 pkt.extend_from_slice(&QCLASS_IN.to_be_bytes());
                 pkt.extend_from_slice(&0u32.to_be_bytes());
                 pkt.extend_from_slice(&16u16.to_be_bytes());
                 let mut ip = [0u8; 16];
-                ip[..chunk.len()].copy_from_slice(chunk);
+                if indexed_addrs {
+                    ip[0] = ci as u8;
+                    ip[1..1 + chunk.len()].copy_from_slice(chunk);
+                } else {
+                    ip[..chunk.len()].copy_from_slice(chunk);
+                }
                 pkt.extend_from_slice(&ip);
             }
         }
@@ -491,16 +508,22 @@ pub fn build_data_response(
             let mut framed = Vec::with_capacity(payload.len() + 2);
             framed.extend_from_slice(&(payload.len() as u16).to_be_bytes());
             framed.extend_from_slice(payload);
-            let rrs = (framed.len() + 3) / 4;
+            let step = if indexed_addrs { 3 } else { 4 };
+            let rrs = (framed.len() + step - 1) / step;
             push_header(&mut pkt, query, RCODE_NOERROR, rrs as u16, ar);
-            for chunk in framed.chunks(4) {
+            for (ci, chunk) in framed.chunks(step).enumerate() {
                 pkt.extend_from_slice(&[0xC0, 0x0C]);
                 pkt.extend_from_slice(&QTYPE_A.to_be_bytes());
                 pkt.extend_from_slice(&QCLASS_IN.to_be_bytes());
                 pkt.extend_from_slice(&0u32.to_be_bytes());
                 pkt.extend_from_slice(&4u16.to_be_bytes());
                 let mut ip = [0u8; 4];
-                ip[..chunk.len()].copy_from_slice(chunk);
+                if indexed_addrs {
+                    ip[0] = ci as u8;
+                    ip[1..1 + chunk.len()].copy_from_slice(chunk);
+                } else {
+                    ip[..chunk.len()].copy_from_slice(chunk);
+                }
                 pkt.extend_from_slice(&ip);
             }
         }
@@ -510,6 +533,17 @@ pub fn build_data_response(
         push_opt(&mut pkt, server_udp_size);
     }
     Ok(pkt)
+}
+
+/// Legacy unindexed wrapper for backwards compatibility.
+pub fn build_data_response(
+    query: &DnsQuery,
+    carrier: Carrier,
+    payload: &[u8],
+    enc: LabelEncoding,
+    server_udp_size: u16,
+) -> Result<Vec<u8>> {
+    build_data_response_indexed(query, carrier, payload, enc, server_udp_size, false)
 }
 
 /// Detailed failure reason when parsing a DNS tunnel response packet.
@@ -532,11 +566,15 @@ impl std::fmt::Display for RespIssue {
     }
 }
 
-/// Extracts the tunnel payload bytes from a DNS response packet, returning detailed error reasons.
-pub fn parse_data_response_detailed(
+/// Extracts the tunnel payload bytes from a DNS response packet, optionally verifying that the
+/// echoed DNS Question matches `expected_qname` (case-insensitive for DNS 0x20 anti-poisoning)
+/// and reassembling indexed `AAAA`/`A` chunks in order even if resolvers shuffle the RRset.
+pub fn parse_data_response_verified(
     pkt: &[u8],
     expected_id: u16,
+    expected_qname: Option<&str>,
     enc: LabelEncoding,
+    indexed_addrs: bool,
 ) -> std::result::Result<Vec<u8>, RespIssue> {
     if pkt.len() < 12 {
         return Err(RespIssue::Malformed("response shorter than 12 bytes"));
@@ -559,9 +597,16 @@ pub fn parse_data_response_detailed(
     let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
     let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
     let mut off = 12usize;
-    for _ in 0..qdcount {
-        let (_, nend) =
+    for qi in 0..qdcount {
+        let (qname, nend) =
             parse_name(pkt, off).map_err(|_| RespIssue::Malformed("invalid question name"))?;
+        if qi == 0 {
+            if let Some(exp) = expected_qname {
+                if !qname.eq_ignore_ascii_case(exp.trim_end_matches('.')) {
+                    return Err(RespIssue::Malformed("question mismatch"));
+                }
+            }
+        }
         off = nend + 4;
         if off > pkt.len() {
             return Err(RespIssue::Malformed("truncated response question"));
@@ -572,6 +617,7 @@ pub fn parse_data_response_detailed(
     }
 
     let mut addr_buf = Vec::new();
+    let mut indexed_chunks: Vec<(u8, Vec<u8>)> = Vec::new();
     let mut addr_type: Option<u16> = None;
     for _ in 0..ancount {
         let (_, nend) =
@@ -633,23 +679,53 @@ pub fn parse_data_response_detailed(
             }
             QTYPE_AAAA if rdlen == 16 => {
                 addr_type = Some(QTYPE_AAAA);
-                addr_buf.extend_from_slice(rdata);
+                if indexed_addrs {
+                    indexed_chunks.push((rdata[0], rdata[1..].to_vec()));
+                } else {
+                    addr_buf.extend_from_slice(rdata);
+                }
             }
             QTYPE_A if rdlen == 4 => {
                 addr_type = Some(QTYPE_A);
-                addr_buf.extend_from_slice(rdata);
+                if indexed_addrs {
+                    indexed_chunks.push((rdata[0], rdata[1..].to_vec()));
+                } else {
+                    addr_buf.extend_from_slice(rdata);
+                }
             }
             _ => {}
         }
     }
 
-    if addr_type.is_some() && addr_buf.len() >= 2 {
-        let len = u16::from_be_bytes([addr_buf[0], addr_buf[1]]) as usize;
-        if 2 + len <= addr_buf.len() {
-            return Ok(addr_buf[2..2 + len].to_vec());
+    if addr_type.is_some() {
+        if indexed_addrs && !indexed_chunks.is_empty() {
+            indexed_chunks.sort_by_key(|(idx, _)| *idx);
+            let mut merged = Vec::with_capacity(indexed_chunks.len() * 15);
+            for (expected, (idx, bytes)) in indexed_chunks.into_iter().enumerate() {
+                if idx as usize != expected {
+                    return Err(RespIssue::Malformed("missing or duplicate address chunk index"));
+                }
+                merged.extend_from_slice(&bytes);
+            }
+            addr_buf = merged;
+        }
+        if addr_buf.len() >= 2 {
+            let len = u16::from_be_bytes([addr_buf[0], addr_buf[1]]) as usize;
+            if 2 + len <= addr_buf.len() {
+                return Ok(addr_buf[2..2 + len].to_vec());
+            }
         }
     }
     Err(RespIssue::Malformed("no usable tunnel answer record"))
+}
+
+/// Extracts the tunnel payload bytes from a DNS response packet, returning detailed error reasons.
+pub fn parse_data_response_detailed(
+    pkt: &[u8],
+    expected_id: u16,
+    enc: LabelEncoding,
+) -> std::result::Result<Vec<u8>, RespIssue> {
+    parse_data_response_verified(pkt, expected_id, None, enc, false)
 }
 
 /// Extracts the tunnel payload bytes from a DNS response packet.

@@ -297,6 +297,11 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeGet
                 candidate_count: 0,
                 standby_resolvers: 0,
                 transport: "UDP".into(),
+                ext_window: false,
+                qname_cap: 101,
+                pacer_ms: 0,
+                timeout_streak: 0,
+                pool_entries: Vec::new(),
                 last_error: String::new(),
             });
         serde_json::to_string(&snap).unwrap_or_else(|_| "{}".into())
@@ -454,6 +459,24 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeUpd
         if let Ok(g) = state().engine.lock() {
             if let Some(eng) = g.as_ref() {
                 eng.tunnel.client.update_system_dns(list);
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativePinResolver(
+    mut env: JNIEnv,
+    _cls: JClass,
+    addr_str: JString,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let raw = jstr_to_string(&mut env, &addr_str);
+        if let Ok(addr) = crate::config::parse_resolver_addr(&raw) {
+            if let Ok(g) = state().engine.lock() {
+                if let Some(eng) = g.as_ref() {
+                    eng.tunnel.client.pin_resolver(addr);
+                }
             }
         }
     }));

@@ -4,8 +4,8 @@ use ed25519_dalek::SigningKey;
 use reidns_proto::codec::LabelEncoding;
 use reidns_proto::frame::{unpack_meta, Hello, PKT_CLOSE, PKT_DATA, PKT_HELLO, PKT_PROBE};
 use reidns_proto::wire::{
-    build_benign_response, build_data_response, build_error_response, parse_query, strip_zone,
-    Carrier, RCODE_FORMERR, RCODE_REFUSED,
+    build_benign_response, build_data_response, build_data_response_indexed, build_error_response,
+    parse_query, strip_zone, Carrier, RCODE_FORMERR, RCODE_REFUSED,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
@@ -197,17 +197,18 @@ impl ServerState {
                     return None;
                 }
                 let hold = if had_work {
-                    Duration::from_millis(1)
+                    Duration::ZERO
                 } else {
                     Duration::from_millis(self.cfg.poll_hold_ms)
                 };
                 let resp_payload = sess.build_response_packet(max_carrier, hold).await?;
-                build_data_response(
+                build_data_response_indexed(
                     &query,
                     carrier,
                     &resp_payload,
                     enc,
                     self.cfg.max_udp_payload,
+                    sess.uses_ext_window(),
                 )
                 .ok()
             }
@@ -232,8 +233,8 @@ fn bind_udp_socket(addr: SocketAddr, reuse_port: bool) -> std::io::Result<UdpSoc
     if addr.is_ipv6() {
         let _ = sock.set_only_v6(false);
     }
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
-    let _ = sock.set_send_buffer_size(4 * 1024 * 1024);
+    let _ = sock.set_recv_buffer_size(8 * 1024 * 1024);
+    let _ = sock.set_send_buffer_size(8 * 1024 * 1024);
     sock.bind(&addr.into())?;
     let std_sock: StdUdpSocket = sock.into();
     UdpSocket::from_std(std_sock)

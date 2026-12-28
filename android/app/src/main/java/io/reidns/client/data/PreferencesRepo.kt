@@ -118,6 +118,22 @@ class PreferencesRepo(context: Context) {
         prefs.edit().putString("active_resolvers", JSONArray(list.distinct()).toString()).apply()
     }
 
+    /** Persists verified working resolvers across restarts for instant (<0.5s) reconnects. */
+    fun loadLastGoodResolvers(): List<String> {
+        val raw = prefs.getString("last_good_resolvers", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            List(arr.length()) { arr.optString(it).trim() }.filter { it.isNotEmpty() }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveLastGoodResolvers(list: List<String>) {
+        val clean = list.map { it.trim().removeSuffix(":53") }.filter { it.isNotEmpty() }.distinct().take(16)
+        if (clean.isNotEmpty()) {
+            prefs.edit().putString("last_good_resolvers", JSONArray(clean).toString()).apply()
+        }
+    }
+
     /** Reads the potentially large candidate resolver pool from `filesDir/resolvers_pool.txt`. */
     fun loadCandidateResolvers(): List<String> {
         if (poolFile.exists()) {
@@ -176,12 +192,15 @@ class PreferencesRepo(context: Context) {
                 carrierOverride = o.optString("carrierOverride", ""),
                 encodingOverride = o.optString("encodingOverride", ""),
                 modeOverride = o.optString("modeOverride", ""),
-                pipeline = o.optInt("pipeline", 32).coerceIn(1, 96),
-                idlePollMs = o.optInt("idlePollMs", 300).coerceIn(100, 5000),
+                pipeline = o.optInt("pipeline", 48).coerceIn(1, 128),
+                idlePollMs = o.optInt("idlePollMs", 500).coerceIn(100, 5000),
                 enableFec = o.optBoolean("enableFec", true),
                 enableCompression = o.optBoolean("enableCompression", true),
                 tcpDns = o.optBoolean("tcpDns", false),
                 ednsUdpSize = o.optInt("ednsUdpSize", 1232).coerceIn(512, 4096),
+                safeQname = o.optInt("safeQname", 101).coerceIn(101, 253),
+                maxQname = o.optInt("maxQname", 253).coerceIn(101, 253),
+                iranSafe = o.optBoolean("iranSafe", false),
                 autoReconnect = o.optBoolean("autoReconnect", true),
                 autoDiscover = o.optBoolean("autoDiscover", true),
                 remoteDns = o.optString("remoteDns", "1.1.1.1:53"),
@@ -214,6 +233,9 @@ class PreferencesRepo(context: Context) {
             put("enableCompression", s.enableCompression)
             put("tcpDns", s.tcpDns)
             put("ednsUdpSize", s.ednsUdpSize)
+            put("safeQname", s.safeQname)
+            put("maxQname", s.maxQname)
+            put("iranSafe", s.iranSafe)
             put("autoReconnect", s.autoReconnect)
             put("autoDiscover", s.autoDiscover)
             put("remoteDns", s.remoteDns)
@@ -240,6 +262,10 @@ class PreferencesRepo(context: Context) {
             put("resolvers", JSONArray(resolvers))
             put("candidate_resolvers", JSONArray(candidateResolvers))
             put("system_dns", JSONArray(systemDns))
+            put("cached_resolvers", JSONArray(loadLastGoodResolvers()))
+            put("safe_qname", s.safeQname)
+            put("max_qname", s.maxQname)
+            put("iran_safe", s.iranSafe)
             put("auto_discover", s.autoDiscover)
             put("carrier", s.carrierOverride)
             put("encoding", s.encodingOverride)
