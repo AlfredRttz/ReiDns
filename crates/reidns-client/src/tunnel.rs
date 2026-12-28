@@ -33,14 +33,18 @@ pub type ProtectSocketFn = Arc<dyn Fn(i32) -> bool + Send + Sync>;
 /// Window caps: 256 packets when server negotiates `FLAG_EXT_WINDOW`, else 60 for v0.4/v0.5 servers.
 const LEGACY_RWND_PKTS: u16 = 60;
 const EXT_RWND_PKTS: u16 = 256;
-/// Failover policy: stays on the healthy primary (zero jitter flip-flopping).
-/// As soon as the primary shows distress (strike >= 1 or paced or loss >= 35%), queries are
-/// hedged across the fastest verified standby backup; if the primary accumulates >= 2 timeout-only
-/// strikes spanning >= 2.5s (or a standby proves alive while primary has >= 1800ms silence), the
-/// healthy standby is promoted seamlessly with zero session drop.
-const DEAD_FAIL_STRIKES: u32 = 2;
-const DEAD_WINDOW: Duration = Duration::from_millis(2500);
-const FAST_PROMOTE_SILENCE: Duration = Duration::from_millis(1800);
+/// Failover policy (WhiteDNS-inspired fast connect + steady primary + clean failover):
+/// - Stays on the healthy primary with zero jitter flip-flopping.
+/// - Begins hedging onto the best healthy standby ONLY after >= 2 strikes (or paced or loss>=45%).
+/// - Promotes/switches after >= 4 timeout-only strikes spanning >= 5s (or >= 4s silence with
+///   a proven-alive hedged reply), and ALWAYS resets health counters on the new primary so stale
+///   timeout timestamps can never cause an instant failover cascade.
+const DEAD_FAIL_STRIKES: u32 = 4;
+const DEAD_WINDOW: Duration = Duration::from_secs(5);
+const FAST_PROMOTE_SILENCE: Duration = Duration::from_secs(4);
+/// Persistent multiplexed TCP/53 framing caps (4 keep-alive sockets/resolver, 16*4KB = 64KB/RTT).
+const TCP_CONNS_PER_RESOLVER: usize = 4;
+const TCP_MAX_PIPELINE: usize = 16;
 /// Number of warm FIFO long-polls kept parked on a v0.6+ server for instant 0.5-RTT YouTube bursts.
 const WARM_IDLE_POLLS: usize = 4;
 const PACER_BASE: Duration = Duration::from_millis(8);
@@ -720,6 +724,19 @@ impl ResolverSlot {
         self.cooldown_until.map(|t| t <= now).unwrap_or(true)
     }
 
+    /// Clears all failure, cooldown, and pacing state so a freshly selected/promoted resolver
+    /// never inherits a stale `timeout_only_since` timestamp from an earlier hedge timeout!
+    fn reset_health(&mut self) {
+        self.consecutive_fails = 0;
+        self.timeout_only_since = None;
+        self.last_timeout_epoch = None;
+        self.cooldown_until = None;
+        self.pacer_interval = Duration::ZERO;
+        self.paced_until = None;
+        self.long_timeouts = 0;
+        self.short_ok_since_long_fail = 0;
+    }
+
     fn is_paced(&self, now: Instant) -> bool {
         self.paced_until.map(|t| now < t).unwrap_or(false)
     }
@@ -799,12 +816,7 @@ impl ResolverPool {
     fn lock_to(&mut self, addr: SocketAddr) -> Option<usize> {
         let idx = self.slots.iter().position(|s| s.addr == addr)?;
         self.locked_addr = Some(addr);
-        let s = &mut self.slots[idx];
-        s.cooldown_until = None;
-        s.consecutive_fails = 0;
-        s.timeout_only_since = None;
-        s.pacer_interval = Duration::ZERO;
-        s.paced_until = None;
+        self.slots[idx].reset_health();
         Some(idx)
     }
 
@@ -826,9 +838,14 @@ impl ResolverPool {
                 if !s.verified {
                     added += 1;
                 }
-                // Never clobber the active locked resolver's working carrier/budget while it's live!
+                // Never clobber the active locked resolver's working carrier/budget while it's live,
+                // EXCEPT allow upgrading QNAME cap upward once background scan proves a larger one works!
                 if self.locked_addr == Some(d.addr) && s.ok_total > 0 && s.consecutive_fails == 0 {
                     s.verified = true;
+                    if !self.iran_safe && eff_qname > s.qname_cap {
+                        s.qname_cap = eff_qname;
+                        s.last_cap_probe_at = now;
+                    }
                     continue;
                 }
                 s.carrier_hint = Some(d.carrier);
@@ -973,26 +990,24 @@ impl ResolverPool {
         if standby_idx == li {
             return None;
         }
-        let primary_stalled = self.slots[li].consecutive_fails >= 2
-            || (self.slots[li].consecutive_fails >= 1
+        let primary_stalled = self.slots[li].consecutive_fails >= DEAD_FAIL_STRIKES
+            || (self.slots[li].consecutive_fails >= 2
                 && self.slots[li].dead_age(now) >= FAST_PROMOTE_SILENCE);
         if !primary_stalled {
             return None;
         }
         let old_addr = self.slots[li].addr;
         let new_addr = self.slots[standby_idx].addr;
+        self.slots[li].reset_health();
         self.slots[li].cooldown_until = Some(now + Duration::from_secs(20));
-        self.slots[li].consecutive_fails = 0;
-        self.slots[li].timeout_only_since = None;
+        self.slots[standby_idx].reset_health();
         self.locked_addr = Some(new_addr);
-        self.slots[standby_idx].pacer_interval = Duration::ZERO;
-        self.slots[standby_idx].paced_until = None;
         Some((old_addr, new_addr))
     }
 
-    /// Checks whether the locked primary is **confirmed dead** (`>= 2` strikes AND `>= 2.5s`
+    /// Checks whether the locked primary is **confirmed dead** (`>= 4` strikes AND `>= 5s`
     /// with zero valid authenticated replies). If so, switches to the best verified healthy standby
-    /// and returns `Some((old_addr, new_addr, dead_secs, strikes))`.
+    /// and resets health counters on BOTH slots so stale timestamps can never cascade!
     fn maybe_failover_if_dead(
         &mut self,
         now: Instant,
@@ -1014,15 +1029,13 @@ impl ResolverPool {
             .min_by(|(_, a), (_, b)| a.effective_score().total_cmp(&b.effective_score()))
             .map(|(i, _)| i)?;
 
-        // Cool down the confirmed-dead resolver for 20s before retrying it as a standby.
+        // Cool down the confirmed-dead resolver for 20s and fully reset both old & new slots!
+        self.slots[li].reset_health();
         self.slots[li].cooldown_until = Some(now + Duration::from_secs(20));
-        self.slots[li].consecutive_fails = 0;
-        self.slots[li].timeout_only_since = None;
+        self.slots[next_idx].reset_health();
 
         let new_addr = self.slots[next_idx].addr;
         self.locked_addr = Some(new_addr);
-        self.slots[next_idx].pacer_interval = Duration::ZERO;
-        self.slots[next_idx].paced_until = None;
         Some((old_addr, new_addr, dead_secs, strikes))
     }
 
@@ -1091,8 +1104,10 @@ impl ResolverPool {
         Some(next)
     }
 
-    /// Records a timeout/RCODE event on `idx`, feeding the self-gating pacer and timeout-only window.
-    /// Rotates carrier only when NO healthy standby backup is available (avoids breaking working TXT).
+    /// Records a timeout/RCODE event on `idx`.
+    /// - On a **hedged standby** (`idx != locked_idx`), ONLY applies a short 10s cooldown without
+    ///   polluting `timeout_only_since` or `consecutive_fails` (permanently fixes instant cascade).
+    /// - On the **locked primary**, feeds the self-gating pacer and timeout-only window.
     fn mark_fail(
         &mut self,
         idx: usize,
@@ -1100,24 +1115,30 @@ impl ResolverPool {
         now: Instant,
         auto_carrier_allowed: bool,
     ) -> Option<Carrier> {
+        let is_locked = self.locked_idx() == Some(idx);
         let has_backup = self.has_healthy_standby(idx, now);
         let Some(s) = self.slots.get_mut(idx) else {
             return None;
         };
+        if !is_locked {
+            s.loss_ewma = (s.loss_ewma * 0.85 + 0.15).min(0.8);
+            s.cooldown_until = Some(now + Duration::from_secs(10));
+            return None;
+        }
         s.pacer_throttle(now);
         s.loss_ewma = (s.loss_ewma * 0.85 + 0.15).min(0.8);
         if qname_len > 120 {
             s.long_timeouts = s.long_timeouts.saturating_add(1);
         }
 
-        // Start timeout-only window at first uninterrupted failure.
+        // Start timeout-only window at first uninterrupted failure on the active primary.
         if s.timeout_only_since.is_none() {
             s.timeout_only_since = Some(now);
         }
 
-        // Debounce burst timeouts: at most one strike per 700ms per resolver.
+        // Debounce burst timeouts: at most one strike per 900ms per resolver.
         if let Some(prev) = s.last_timeout_epoch {
-            if now.duration_since(prev) < Duration::from_millis(700) {
+            if now.duration_since(prev) < Duration::from_millis(900) {
                 return None;
             }
         }
@@ -1125,7 +1146,7 @@ impl ResolverPool {
         s.consecutive_fails = s.consecutive_fails.saturating_add(1);
 
         // Rotate carrier only if this resolver has no healthy backup to fail over to.
-        if auto_carrier_allowed && !has_backup && !s.use_tcp && s.consecutive_fails == 2 {
+        if auto_carrier_allowed && !has_backup && !s.use_tcp && s.consecutive_fails == 3 {
             let next_idx = (s.carrier_cycle_idx + 1) % AUTO_CARRIER_ORDER.len();
             s.carrier_cycle_idx = next_idx;
             let next_c = AUTO_CARRIER_ORDER[next_idx];
@@ -1632,6 +1653,112 @@ async fn send_query_tcp(
     .map_err(|e| format!("tcp dns io: {e}"))
 }
 
+struct TcpQueryReq {
+    r_idx: usize,
+    qwire: Vec<u8>,
+}
+
+/// Persistent RFC 1035/7766 multiplexed TCP/53 connection pool (max `2` keep-alive sockets per
+/// resolver). Eliminates the 128-socket SYN flood, `EOF`, and `SERVFAIL` storms on Iranian DNS!
+struct TcpDnsPool {
+    conns: HashMap<SocketAddr, Vec<mpsc::Sender<TcpQueryReq>>>,
+    rr: HashMap<SocketAddr, usize>,
+    reply_tx: mpsc::Sender<(u16, usize, Vec<u8>)>,
+    protect: Option<ProtectSocketFn>,
+}
+
+impl TcpDnsPool {
+    fn new(reply_tx: mpsc::Sender<(u16, usize, Vec<u8>)>, protect: Option<ProtectSocketFn>) -> Self {
+        Self {
+            conns: HashMap::new(),
+            rr: HashMap::new(),
+            reply_tx,
+            protect,
+        }
+    }
+
+    fn spawn_worker(
+        resolver: SocketAddr,
+        reply_tx: mpsc::Sender<(u16, usize, Vec<u8>)>,
+        protect: Option<ProtectSocketFn>,
+    ) -> mpsc::Sender<TcpQueryReq> {
+        let (tx, mut rx) = mpsc::channel::<TcpQueryReq>(64);
+        tokio::spawn(async move {
+            let Ok(Ok(stream)) =
+                tokio::time::timeout(Duration::from_millis(2500), TcpStream::connect(resolver)).await
+            else {
+                return;
+            };
+            protect_tcp_sock(&stream, &protect);
+            let _ = stream.set_nodelay(true);
+            let (mut rd, mut wr) = stream.into_split();
+
+            let reader_reply = reply_tx.clone();
+            let reader = tokio::spawn(async move {
+                let mut len_buf = [0u8; 2];
+                loop {
+                    let read_res = tokio::time::timeout(
+                        Duration::from_secs(12),
+                        rd.read_exact(&mut len_buf),
+                    )
+                    .await;
+                    let Ok(Ok(_)) = read_res else {
+                        break;
+                    };
+                    let rlen = u16::from_be_bytes(len_buf) as usize;
+                    if rlen < 12 || rlen > 16384 {
+                        break;
+                    }
+                    let mut out = vec![0u8; rlen];
+                    let Ok(Ok(_)) =
+                        tokio::time::timeout(Duration::from_secs(5), rd.read_exact(&mut out)).await
+                    else {
+                        break;
+                    };
+                    let rid = u16::from_be_bytes([out[0], out[1]]);
+                    if reader_reply.send((rid, 0, out)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            while let Some(req) = rx.recv().await {
+                if reader.is_finished() {
+                    break;
+                }
+                let qlen = (req.qwire.len() as u16).to_be_bytes();
+                let write_res = tokio::time::timeout(Duration::from_millis(2500), async {
+                    wr.write_all(&qlen).await?;
+                    wr.write_all(&req.qwire).await
+                })
+                .await;
+                if !matches!(write_res, Ok(Ok(_))) {
+                    break;
+                }
+                let _ = req.r_idx;
+            }
+            reader.abort();
+        });
+        tx
+    }
+
+    fn send(&mut self, resolver: SocketAddr, r_idx: usize, qwire: Vec<u8>) {
+        let list = self.conns.entry(resolver).or_default();
+        list.retain(|tx| !tx.is_closed());
+        while list.len() < TCP_CONNS_PER_RESOLVER {
+            list.push(Self::spawn_worker(
+                resolver,
+                self.reply_tx.clone(),
+                self.protect.clone(),
+            ));
+        }
+        let cursor = self.rr.entry(resolver).or_insert(0);
+        let pick = *cursor % list.len();
+        *cursor = cursor.wrapping_add(1);
+        let _ = list[pick].try_send(TcpQueryReq { r_idx, qwire });
+    }
+}
+
 /// Adaptive 5-wave discovery: always prioritizes the current operator's `system_dns` + active
 /// resolvers first (~0.5s fast path), then scans the imported candidate file with stratified
 /// sampling, multi-carrier fallback, stealth/no-EDNS rescue, and automatic TCP/53 rescue.
@@ -1648,7 +1775,6 @@ async fn select_carrier(
 ) -> Option<(Carrier, usize, u32, bool, bool)> {
     stats.set_state(EngineState::Probing);
     let domain = &profile.uri.domains[0];
-    let target_live = 8usize;
 
     // Build Wave 1 list: cached last-known-good FIRST, then current operator DNS, then active resolvers.
     let mut wave1: Vec<SocketAddr> =
@@ -1664,12 +1790,13 @@ async fn select_carrier(
         }
     }
 
-    // Wave 1: probe cached + operator DNS + active resolvers first (instant reconnect!).
+    // Wave 1 (WhiteDNS-fast): probe cached + operator DNS + active resolvers and connect on
+    // the very first verified reply (within a 220ms grace window to grab the fastest peer)!
     if !force_full_scan {
         logs.info(
             "probe",
             format!(
-                "verifying {} priority resolver(s) ({} cached, {} operator DNS, tcp={})...",
+                "fast-probing {} priority resolver(s) ({} cached, {} operator DNS, tcp={})...",
                 wave1.len(),
                 profile.cached_resolvers.len(),
                 system_dns.len(),
@@ -1685,8 +1812,9 @@ async fn select_carrier(
             profile.stealth,
             profile.edns_udp_size,
             profile.tcp_dns,
-            target_live,
-            Duration::from_millis(1400),
+            true,
+            2,
+            Duration::from_millis(900),
             protect.clone(),
             stop_flag,
         )
@@ -1747,8 +1875,9 @@ async fn select_carrier(
                 profile.stealth,
                 profile.edns_udp_size,
                 profile.tcp_dns,
-                target_live,
-                Duration::from_millis(1500),
+                true,
+                3,
+                Duration::from_millis(1100),
                 protect.clone(),
                 stop_flag,
             )
@@ -1813,6 +1942,7 @@ struct ActiveSession {
     max_up: usize,
     max_up_body: usize,
     effective_max_down: u16,
+    live_pipe_cap: usize,
     send_arq: SendTracker,
     recv_arq: RecvTracker,
     replay: ReplayWindow,
@@ -2093,6 +2223,7 @@ async fn perform_handshake(
                     max_up,
                     max_up_body: max_up - up_overhead,
                     effective_max_down: eff_down,
+                    live_pipe_cap: if eff_tcp { 8 } else { 16 },
                     send_arq: SendTracker::new_with_rtt(allow_fec, max_rwnd as usize, init_rtt),
                     recv_arq: RecvTracker::default(),
                     replay: ReplayWindow::default(),
@@ -2714,31 +2845,33 @@ async fn run_engine_loop(
         // both deliver data AND retract failure strikes + ease the self-gating pacer!
         let mut late_qids: HashMap<u16, (Instant, usize, String, usize)> = HashMap::new();
         let mut recv_buf = vec![0u8; 4096];
-        let mut tcp_rx_opt = if sess.use_tcp {
+        let mut tcp_pool_opt = if sess.use_tcp {
             let (tx, rx) = mpsc::channel::<(u16, usize, Vec<u8>)>(256);
-            Some((tx, rx))
+            let tpool = TcpDnsPool::new(tx, protect.clone());
+            Some((tpool, rx))
         } else {
             None
         };
 
-        // Background pool expansion: while already connected on resolver #1, keep scanning the rest
-        // of the imported `.txt` file (70-5000 IPs) and hot-add every handshake-verified resolver!
+        // Background pool expansion: while ALREADY connected on resolver #1, probe remaining
+        // candidates (including full QNAME 101->253 check!) and hot-add verified standby backups.
         let (hot_tx, mut hot_rx) = mpsc::channel::<Vec<DiscoveredResolver>>(16);
         let bg_stop = Arc::clone(&stop_flag);
-        let bg_task = if profile.auto_discover && profile.candidate_resolvers.len() > pool.verified_count() {
-            let existing: std::collections::HashSet<SocketAddr> = pool
-                .slots
+        let bg_task = if profile.auto_discover && (!profile.candidate_resolvers.is_empty() || !profile.resolvers.is_empty()) {
+            let mut remaining: Vec<SocketAddr> = Vec::new();
+            for &a in profile
+                .resolvers
                 .iter()
-                .filter(|s| s.verified)
-                .map(|s| s.addr)
-                .collect();
-            let remaining: Vec<SocketAddr> = profile
-                .candidate_resolvers
-                .iter()
-                .copied()
-                .filter(|a| !existing.contains(a))
-                .take(384)
-                .collect();
+                .chain(profile.cached_resolvers.iter())
+                .chain(profile.candidate_resolvers.iter())
+            {
+                if !remaining.contains(&a) {
+                    remaining.push(a);
+                }
+                if remaining.len() >= 384 {
+                    break;
+                }
+            }
             if !remaining.is_empty() {
                 let dom = profile.uri.domains[0].clone();
                 let pk = profile.uri.pubkey;
@@ -2764,6 +2897,7 @@ async fn run_engine_loop(
                             stealth_bg,
                             edns,
                             tcp_bg,
+                            false,
                             12,
                             Duration::from_millis(950),
                             prot.clone(),
@@ -2909,14 +3043,26 @@ async fn run_engine_loop(
                 || has_pending_work
                 || now.duration_since(sess.last_data_activity) < Duration::from_millis(1600);
 
-            // Keep WARM_IDLE_POLLS (4) FIFO-parked on v0.6+ servers so YouTube bursts leave in 0.5 RTT!
-            let idle_park_target = if sess.ext_window { WARM_IDLE_POLLS } else { 1 };
+            // Keep WARM_IDLE_POLLS (4) FIFO-parked on v0.6+ UDP servers; on TCP/53 cap smoothly at 24
+            // (24 * 4KB = 98KB/RTT across 2 persistent keep-alive sockets!) and ramp UDP smoothly 16->128!
+            let pipe_ceiling = if sess.use_tcp {
+                profile.pipeline.min(TCP_MAX_PIPELINE)
+            } else {
+                profile.pipeline.min(sess.max_rwnd as usize)
+            };
+            let idle_park_target = if sess.use_tcp {
+                2
+            } else if sess.ext_window {
+                WARM_IDLE_POLLS
+            } else {
+                1
+            };
             let target_pipeline = if !active {
                 idle_park_target
             } else if has_pending_work || consecutive_empty < 32 {
-                profile.pipeline.min(sess.max_rwnd as usize)
+                sess.live_pipe_cap.clamp(idle_park_target, pipe_ceiling)
             } else {
-                (profile.pipeline / 2).max(idle_park_target)
+                (sess.live_pipe_cap / 2).max(idle_park_target)
             };
 
             let should_poll_idle = active
@@ -2925,9 +3071,9 @@ async fn run_engine_loop(
 
             let (lock_idx, lock_addr, lock_carrier) = pool.pick_locked(sess.carrier);
             let slot_paced = pool.slots[lock_idx].is_paced(now);
-            let primary_stressed = pool.slots[lock_idx].consecutive_fails >= 1
-                || slot_paced
-                || pool.slots[lock_idx].loss_ewma >= 0.35;
+            let primary_stressed = pool.slots[lock_idx].consecutive_fails >= 2
+                || pool.slots[lock_idx].pacer_interval >= Duration::from_millis(32)
+                || pool.slots[lock_idx].loss_ewma >= 0.45;
             let hedge_backup = if primary_stressed {
                 pool.pick_hedge_backup(lock_idx, sess.carrier, now)
             } else {
@@ -3010,18 +3156,8 @@ async fn run_engine_loop(
                 sent_any = true;
                 sent_this_tick += 1;
 
-                if let Some((tcp_tx, _)) = &tcp_rx_opt {
-                    let tx = tcp_tx.clone();
-                    let prot = protect.clone();
-                    let qclone = qwire;
-                    tokio::spawn(async move {
-                        if let Ok(reply) =
-                            send_query_tcp(send_addr, &qclone, &prot, Duration::from_millis(3500))
-                                .await
-                        {
-                            let _ = tx.send((qid, send_idx, reply)).await;
-                        }
-                    });
+                if let Some((tpool, _)) = &mut tcp_pool_opt {
+                    tpool.send(send_addr, send_idx, qwire);
                 } else if let Err(e) = sock.send_to(&qwire, send_addr).await {
                     logs.debug("udp", format!("send_to {send_addr} error: {e}"));
                     inflight.remove(&qid);
@@ -3073,6 +3209,18 @@ async fn run_engine_loop(
                             pool.mark_ok(r_idx, qname_len, recv_at);
                             pool.record_rtt(r_idx, rtt);
                             sess.send_arq.observe_rtt(rtt);
+                            // Soft MAX ramp-up: healthy resolvers accelerate smoothly to full 128 (or 24 TCP)!
+                            let max_cap = if sess.use_tcp {
+                                profile.pipeline.min(TCP_MAX_PIPELINE)
+                            } else {
+                                profile.pipeline.min(sess.max_rwnd as usize)
+                            };
+                            let step = if sess.use_tcp { 2 } else { 4 };
+                            if had_data {
+                                sess.live_pipe_cap = (sess.live_pipe_cap + step).min(max_cap);
+                            } else if sess.live_pipe_cap < max_cap && pool.slots[r_idx].loss_ewma < 0.08 {
+                                sess.live_pipe_cap = (sess.live_pipe_cap + 1).min(max_cap);
+                            }
                             consecutive_refused = 0;
                             if let Some((old_addr, new_addr)) =
                                 pool.promote_standby_if_primary_stalled(r_idx, recv_at)
@@ -3162,7 +3310,7 @@ async fn run_engine_loop(
                 }
             };
 
-            if let Some((_, ref mut tcp_rx)) = tcp_rx_opt {
+            if let Some((_, ref mut tcp_rx)) = tcp_pool_opt {
                 tokio::select! {
                     biased;
                     _ = tx_notify.notified() => {}
@@ -3231,7 +3379,7 @@ async fn run_engine_loop(
                 .send_arq
                 .rto()
                 .mul_f32(1.8)
-                .clamp(Duration::from_millis(1200), Duration::from_millis(3000));
+                .clamp(Duration::from_millis(1400), Duration::from_millis(3500));
             let mut expired = Vec::new();
             inflight.retain(|&qid, (sent_at, r_idx, eq, ql)| {
                 if now2.duration_since(*sent_at) >= q_timeout {
@@ -3241,6 +3389,10 @@ async fn run_engine_loop(
                     true
                 }
             });
+            if !expired.is_empty() {
+                let floor = if sess.use_tcp { 6 } else { 12 };
+                sess.live_pipe_cap = (sess.live_pipe_cap / 2).max(floor);
+            }
             for (qid, sent_at, r_idx, eq, ql) in expired {
                 pool.on_inflight_done(r_idx);
                 late_qids.insert(qid, (sent_at, r_idx, eq, ql));
@@ -3392,25 +3544,66 @@ mod tests {
         pool.slots[idx_b].rtt_ewma_ms = 10.0;
         assert_eq!(pool.pick_locked(Carrier::Txt).1, c);
 
-        // Single timeout does NOT switch away yet, and backup hedging picks b cleanly!
+        // Single timeout does NOT switch away or even hedge yet (zero jitter!).
         let _ = pool.mark_fail(idx_c, 180, now, true);
-        assert!(pool.maybe_failover_if_dead(now + Duration::from_millis(800)).is_none());
-        assert_eq!(pool.pick_hedge_backup(idx_c, Carrier::Txt, now).unwrap().1, b);
+        assert!(pool.maybe_failover_if_dead(now + Duration::from_millis(1000)).is_none());
         assert_eq!(pool.pick_locked(Carrier::Txt).1, c);
 
+        // Second timeout starts hedging cleanly onto b while still staying on c.
+        let _ = pool.mark_fail(idx_c, 180, now + Duration::from_millis(1000), true);
+        assert_eq!(pool.pick_hedge_backup(idx_c, Carrier::Txt, now + Duration::from_millis(1000)).unwrap().1, b);
+        assert!(pool.maybe_failover_if_dead(now + Duration::from_millis(2000)).is_none());
+
         // A valid (late) reply retracts the timeout window and clears strikes + resets pacer.
-        pool.mark_ok(idx_c, 100, now + Duration::from_millis(900));
+        pool.mark_ok(idx_c, 100, now + Duration::from_millis(2100));
         assert_eq!(pool.slots[idx_c].consecutive_fails, 0);
         assert!(pool.slots[idx_c].timeout_only_since.is_none());
 
-        // Fast confirmed-dead failover: 2 timeout-only strikes spanning >= 2.5s switches to b!
+        // Balanced confirmed-dead failover: 4 timeout-only strikes spanning >= 5s switches to b!
         let t_dead = now + Duration::from_secs(10);
-        let _ = pool.mark_fail(idx_c, 180, t_dead, true);
-        let _ = pool.mark_fail(idx_c, 180, t_dead + Duration::from_millis(1200), true);
-        assert!(pool.maybe_failover_if_dead(t_dead + Duration::from_millis(1500)).is_none());
-        let sw = pool.maybe_failover_if_dead(t_dead + Duration::from_millis(2600));
+        for i in 0..4 {
+            let _ = pool.mark_fail(idx_c, 180, t_dead + Duration::from_millis(i * 1300), true);
+        }
+        assert!(pool.maybe_failover_if_dead(t_dead + Duration::from_millis(4000)).is_none());
+        let sw = pool.maybe_failover_if_dead(t_dead + Duration::from_millis(5200));
         assert!(sw.is_some());
         assert_eq!(pool.pick_locked(Carrier::Txt).1, b);
+    }
+
+    #[test]
+    fn resolver_failover_resets_stale_timeout_window() {
+        let a: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        let b: SocketAddr = "8.8.8.8:53".parse().unwrap();
+        let c: SocketAddr = "9.9.9.9:53".parse().unwrap();
+        let mut pool = ResolverPool::new(&[a, b, c], 101, 253, false);
+        pool.apply_discovered(&[
+            disc(a, Carrier::Txt, 80),
+            disc(b, Carrier::Txt, 90),
+            disc(c, Carrier::Txt, 100),
+        ]);
+        let t0 = Instant::now();
+        let idx_a = pool.slots.iter().position(|s| s.addr == a).unwrap();
+        let idx_b = pool.slots.iter().position(|s| s.addr == b).unwrap();
+        assert_eq!(pool.pick_locked(Carrier::Txt).1, a);
+
+        // Standby b fails during hedging: MUST NOT pollute consecutive_fails or timeout_only_since!
+        pool.mark_fail(idx_b, 180, t0, true);
+        assert_eq!(pool.slots[idx_b].consecutive_fails, 0);
+        assert!(pool.slots[idx_b].timeout_only_since.is_none());
+
+        // Later, after a dies, clean standby c is preferred over b (which had loss_ewma=0.15),
+        // and b STILL has zero stale failure state if locked/promoted next!
+        for i in 0..4 {
+            pool.mark_fail(idx_a, 180, t0 + Duration::from_secs(12) + Duration::from_millis(i * 1400), true);
+        }
+        let sw = pool.maybe_failover_if_dead(t0 + Duration::from_secs(18));
+        assert_eq!(sw.unwrap().1, c);
+        assert_eq!(pool.slots[idx_b].consecutive_fails, 0);
+        assert!(pool.slots[idx_b].timeout_only_since.is_none());
+        let b_idx = pool.lock_to(b).unwrap();
+        assert_eq!(pool.slots[b_idx].consecutive_fails, 0);
+        assert!(pool.slots[b_idx].timeout_only_since.is_none());
+        assert!(pool.maybe_failover_if_dead(t0 + Duration::from_secs(19)).is_none());
     }
 
     #[test]

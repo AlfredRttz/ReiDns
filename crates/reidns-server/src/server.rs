@@ -257,11 +257,13 @@ async fn run_udp_worker(state: Arc<ServerState>, sock: Arc<UdpSocket>) {
     }
 }
 
-async fn handle_tcp_dns_conn(state: Arc<ServerState>, mut stream: TcpStream) {
+async fn handle_tcp_dns_conn(state: Arc<ServerState>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
+    let (mut rd, wr) = stream.into_split();
+    let wr = Arc::new(tokio::sync::Mutex::new(wr));
     loop {
         let mut len_buf = [0u8; 2];
-        match tokio::time::timeout(Duration::from_secs(30), stream.read_exact(&mut len_buf)).await {
+        match tokio::time::timeout(Duration::from_secs(30), rd.read_exact(&mut len_buf)).await {
             Ok(Ok(_)) => {}
             _ => break,
         }
@@ -270,19 +272,24 @@ async fn handle_tcp_dns_conn(state: Arc<ServerState>, mut stream: TcpStream) {
             break;
         }
         let mut qbuf = vec![0u8; qlen];
-        if stream.read_exact(&mut qbuf).await.is_err() {
+        if rd.read_exact(&mut qbuf).await.is_err() {
             break;
         }
-        if let Some(reply) = state.handle_dns_packet(&qbuf, Some(8192)).await {
-            if reply.len() <= u16::MAX as usize {
-                let rlen = (reply.len() as u16).to_be_bytes();
-                if stream.write_all(&rlen).await.is_err()
-                    || stream.write_all(&reply).await.is_err()
-                {
-                    break;
+        // RFC 7766 out-of-order pipelining: spawn per query so parked empty polls never block data!
+        let st = Arc::clone(&state);
+        let wr_c = Arc::clone(&wr);
+        tokio::spawn(async move {
+            if let Some(reply) = st.handle_dns_packet(&qbuf, Some(8192)).await {
+                if reply.len() <= u16::MAX as usize {
+                    let rlen = (reply.len() as u16).to_be_bytes();
+                    let mut out = Vec::with_capacity(2 + reply.len());
+                    out.extend_from_slice(&rlen);
+                    out.extend_from_slice(&reply);
+                    let mut guard = wr_c.lock().await;
+                    let _ = guard.write_all(&out).await;
                 }
             }
-        }
+        });
     }
 }
 

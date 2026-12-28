@@ -395,7 +395,7 @@ fun TunnelScreen(
                         SignalBadge("+${telemetry.standbyResolvers} BAK", SignalColors.TextMuted)
                     }
                     if (telemetry.timeoutStreak > 0) {
-                        SignalBadge("STRIKE ${telemetry.timeoutStreak}/2", SignalColors.Coral)
+                        SignalBadge("STRIKE ${telemetry.timeoutStreak}/4", SignalColors.Coral)
                     }
                 }
             }

@@ -675,6 +675,7 @@ pub async fn discover_live_resolvers(
         stealth,
         edns_udp_size,
         false,
+        false,
         target_live,
         per_probe_timeout,
         protect,
@@ -693,6 +694,7 @@ pub async fn discover_live_resolvers_adaptive(
     stealth: bool,
     edns_udp_size: u16,
     prefer_tcp: bool,
+    fast_connect: bool,
     target_live: usize,
     per_probe_timeout: Duration,
     protect: Option<ProbeProtectFn>,
@@ -715,7 +717,11 @@ pub async fn discover_live_resolvers_adaptive(
     let sem = Arc::new(Semaphore::new(MAX_GLOBAL_INFLIGHT_PROBES));
     let mut found: Vec<DiscoveredResolver> = Vec::new();
     let chunk_size = 32usize;
-    let fast_timeout = per_probe_timeout.min(Duration::from_millis(1200));
+    let fast_timeout = per_probe_timeout.min(if fast_connect {
+        Duration::from_millis(850)
+    } else {
+        Duration::from_millis(1200)
+    });
 
     let probe_udp_wave = |addrs: Vec<SocketAddr>,
                           wave_carriers: Vec<Carrier>,
@@ -732,7 +738,7 @@ pub async fn discover_live_resolvers_adaptive(
             if cancel.load(Ordering::Relaxed) || wave_found.len() >= want {
                 break;
             }
-            let mut handles = Vec::with_capacity(chunk.len());
+            let mut set = tokio::task::JoinSet::new();
             for &addr in chunk {
                 if cancel.load(Ordering::Relaxed) {
                     break;
@@ -741,7 +747,7 @@ pub async fn discover_live_resolvers_adaptive(
                 let dom = domain.clone();
                 let wc = wave_carriers.clone();
                 let p = prot.clone();
-                handles.push(tokio::spawn(async move {
+                set.spawn(async move {
                     let mut best: Option<(Carrier, u32, u16)> = None;
                     for c in wc {
                         let Ok(_perm) = sem.acquire().await else {
@@ -768,6 +774,11 @@ pub async fn discover_live_resolvers_adaptive(
                     let Ok(_perm) = sem.acquire().await else {
                         return None;
                     };
+                    let hs_timeout = if fast_connect {
+                        timeout.max(Duration::from_millis(1100))
+                    } else {
+                        timeout.max(Duration::from_millis(1800))
+                    };
                     match verify_handshake_via(
                         addr,
                         &dom,
@@ -776,24 +787,29 @@ pub async fn discover_live_resolvers_adaptive(
                         carrier,
                         wave_stealth,
                         wave_edns,
-                        timeout.max(Duration::from_millis(1800)),
+                        hs_timeout,
                         p.as_ref(),
                     )
                     .await
                     {
                         Ok((hs_rtt, eff_down, edns_used)) => {
-                            let max_qname = probe_qname_capacity(
-                                addr,
-                                &dom,
-                                enc,
-                                tag,
-                                carrier,
-                                wave_stealth,
-                                edns_used,
-                                timeout.max(Duration::from_millis(1200)),
-                                p.as_ref(),
-                            )
-                            .await;
+                            // Fast-connect skips blocking 3-step QNAME probing; background scan upgrades it right after!
+                            let max_qname = if fast_connect {
+                                101
+                            } else {
+                                probe_qname_capacity(
+                                    addr,
+                                    &dom,
+                                    enc,
+                                    tag,
+                                    carrier,
+                                    wave_stealth,
+                                    edns_used,
+                                    timeout.max(Duration::from_millis(1100)),
+                                    p.as_ref(),
+                                )
+                                .await
+                            };
                             Some(DiscoveredResolver {
                                 addr,
                                 carrier,
@@ -808,11 +824,36 @@ pub async fn discover_live_resolvers_adaptive(
                         }
                         Err(_) => None,
                     }
-                }));
+                });
             }
-            for h in handles {
-                if let Ok(Some(res)) = h.await {
-                    wave_found.push(res);
+            // Stream results immediately (WhiteDNS-style): never block waiting for the slowest IP!
+            let mut grace_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                if cancel.load(Ordering::Relaxed) || wave_found.len() >= want {
+                    set.abort_all();
+                    break;
+                }
+                let next = if let Some(dl) = grace_deadline {
+                    match tokio::time::timeout_at(dl, set.join_next()).await {
+                        Ok(Some(res)) => Some(res),
+                        Ok(None) | Err(_) => {
+                            set.abort_all();
+                            break;
+                        }
+                    }
+                } else {
+                    set.join_next().await
+                };
+                match next {
+                    Some(Ok(Some(res))) => {
+                        wave_found.push(res);
+                        if fast_connect && grace_deadline.is_none() {
+                            grace_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(220));
+                        }
+                    }
+                    Some(_) => {}
+                    None => break,
                 }
             }
         }
@@ -833,7 +874,7 @@ pub async fn discover_live_resolvers_adaptive(
             if cancel.load(Ordering::Relaxed) || wave_found.len() >= want {
                 break;
             }
-            let mut handles = Vec::with_capacity(chunk.len());
+            let mut set = tokio::task::JoinSet::new();
             for &addr in chunk {
                 if cancel.load(Ordering::Relaxed) {
                     break;
@@ -842,7 +883,7 @@ pub async fn discover_live_resolvers_adaptive(
                 let dom = domain.clone();
                 let wc = wave_carriers.clone();
                 let p = prot.clone();
-                handles.push(tokio::spawn(async move {
+                set.spawn(async move {
                     let mut best_c = None;
                     for c in wc {
                         let Ok(_perm) = sem.acquire().await else {
@@ -875,7 +916,7 @@ pub async fn discover_live_resolvers_adaptive(
                         enc,
                         carrier,
                         wave_stealth,
-                        timeout.max(Duration::from_millis(1600)),
+                        timeout.max(Duration::from_millis(1200)),
                         p.as_ref(),
                     )
                     .await
@@ -893,11 +934,35 @@ pub async fn discover_live_resolvers_adaptive(
                         }),
                         Err(_) => None,
                     }
-                }));
+                });
             }
-            for h in handles {
-                if let Ok(Some(res)) = h.await {
-                    wave_found.push(res);
+            let mut grace_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                if cancel.load(Ordering::Relaxed) || wave_found.len() >= want {
+                    set.abort_all();
+                    break;
+                }
+                let next = if let Some(dl) = grace_deadline {
+                    match tokio::time::timeout_at(dl, set.join_next()).await {
+                        Ok(Some(res)) => Some(res),
+                        Ok(None) | Err(_) => {
+                            set.abort_all();
+                            break;
+                        }
+                    }
+                } else {
+                    set.join_next().await
+                };
+                match next {
+                    Some(Ok(Some(res))) => {
+                        wave_found.push(res);
+                        if fast_connect && grace_deadline.is_none() {
+                            grace_deadline =
+                                Some(tokio::time::Instant::now() + Duration::from_millis(250));
+                        }
+                    }
+                    Some(_) => {}
+                    None => break,
                 }
             }
         }
