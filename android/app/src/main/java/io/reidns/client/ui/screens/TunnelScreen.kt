@@ -425,7 +425,7 @@ fun TunnelScreen(
                         )
                     }
                     Text(
-                        text = "${orderedPool.size} node(s) · auto-hedge failover",
+                        text = "${orderedPool.size} node(s) · Multi-AIMD parallel",
                         color = SignalColors.TextMuted,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace
@@ -465,7 +465,7 @@ fun TunnelScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         if (entry.verified && !entry.locked) {
-                                            SignalBadge("BAK", SignalColors.Ice)
+                                            SignalBadge("LIVE", SignalColors.Ice)
                                         }
                                     }
                                     val pacerTxt = if (entry.pacerMs > 0) " · pacer ${entry.pacerMs}ms" else ""
@@ -480,19 +480,19 @@ fun TunnelScreen(
                                     )
                                 }
                                 if (entry.locked) {
-                                    SignalBadge("LOCKED", SignalColors.Coffee)
+                                    SignalBadge("PRIMARY", SignalColors.Coffee)
                                 } else {
                                     OutlinedButton(
                                         onClick = {
                                             onPinResolver(entry.addr)
-                                            Toast.makeText(ctx, "Locked ${entry.addr}", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(ctx, "Prioritizing ${entry.addr}", Toast.LENGTH_SHORT).show()
                                         },
                                         shape = RoundedCornerShape(8.dp),
                                         border = BorderStroke(1.dp, SignalColors.Coffee.copy(alpha = 0.55f))
                                     ) {
                                         Icon(Icons.Rounded.Lock, contentDescription = null, tint = SignalColors.Coffee, modifier = Modifier.size(13.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Lock", color = SignalColors.Coffee, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                        Text("Prefer", color = SignalColors.Coffee, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                                     }
                                 }
                             }
