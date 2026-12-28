@@ -192,7 +192,7 @@ class PreferencesRepo(context: Context) {
                 carrierOverride = o.optString("carrierOverride", ""),
                 encodingOverride = o.optString("encodingOverride", ""),
                 modeOverride = "",
-                pipeline = 128,
+                pipeline = 192,
                 idlePollMs = 450,
                 enableFec = o.optBoolean("enableFec", true),
                 enableCompression = o.optBoolean("enableCompression", true),
@@ -270,7 +270,7 @@ class PreferencesRepo(context: Context) {
             put("carrier", s.carrierOverride)
             put("encoding", s.encodingOverride)
             put("mode", "")
-            put("pipeline", 128)
+            put("pipeline", 192)
             put("idle_poll_ms", 450)
             put("enable_fec", s.enableFec)
             put("enable_compression", s.enableCompression)

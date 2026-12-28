@@ -43,7 +43,7 @@ data class AppSettings(
     val carrierOverride: String = "",
     val encodingOverride: String = "",
     val modeOverride: String = "",
-    val pipeline: Int = 128,
+    val pipeline: Int = 192,
     val idlePollMs: Int = 450,
     val enableFec: Boolean = true,
     val enableCompression: Boolean = true,

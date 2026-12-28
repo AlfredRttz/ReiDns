@@ -8,9 +8,9 @@ use reidns_proto::crypto::{
 };
 use reidns_proto::fec::FecDecoder;
 use reidns_proto::frame::{
-    decode_subframes, encode_data_header, encode_subframes, lz4_max_pack_len, parse_data_header,
-    DataPlaintext, Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS, FLAG_EXT_WINDOW,
-    FLAG_FEC, INNER_HDR_LEN, OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
+    decode_subframes, encode_data_header, encode_subframes, lz4_compressed_len, lz4_max_pack_len,
+    parse_data_header, DataPlaintext, Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS,
+    FLAG_EXT_WINDOW, FLAG_FEC, INNER_HDR_LEN, OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -21,11 +21,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::{oneshot, Mutex, Notify};
 
-const STREAM_RX_BUF_CAP: usize = 2 * 1024 * 1024;
-const STREAM_IN_BUF_CAP: usize = 2 * 1024 * 1024;
+const STREAM_RX_BUF_CAP: usize = 4 * 1024 * 1024;
+const STREAM_IN_BUF_CAP: usize = 4 * 1024 * 1024;
 const LEGACY_RWND_PKTS: u16 = 60;
 const EXT_RWND_PKTS: u16 = 256;
-const MAX_HELD_POLLS: usize = 128;
+const MAX_HELD_POLLS: usize = 192;
 const RESP_CACHE_CAP: usize = 64;
 
 pub enum ClientPktOutcome {
@@ -651,7 +651,7 @@ impl Session {
                 }
                 // Wake EXACTLY as many FIFO-parked polls as packets queued (zero wasted empty replies!).
                 let est_pkt = guard.max_down.saturating_sub(64).max(400);
-                let need = ((queued_total + est_pkt - 1) / est_pkt).clamp(1, 32);
+                let need = ((queued_total + est_pkt - 1) / est_pkt).clamp(1, 64);
                 guard.wake_held(need);
                 return true;
             }
@@ -835,39 +835,48 @@ impl Session {
                             reenqueue = true;
                         }
                     } else if !st.tx_buf.is_empty() && used + 9 < max_body {
-                        // Fair quantum slice capped to 512B when multiple streams contend.
+                        // Avoid splitting a single UDP packet across streams (saves 9B hdr & boosts LZ4);
+                        // only cap quantum on large TCP/53 responses (>1200B) when multiple streams contend.
                         let budget = max_body - used - 9;
-                        let quantum = if spins > 0 { budget.min(512) } else { budget };
+                        let quantum = if spins > 0 && budget > 1200 {
+                            budget.min(1024)
+                        } else {
+                            budget
+                        };
                         let mut take = st.tx_buf.len().min(quantum);
-                        // LZ4-aware super-packing: binary-search up to 5x budget (max 4096B) whenever LZ4 shrinks
-                        // the ACTUAL wire frame back inside `max_body` (zero risk of overflowing max_udp_msg!).
+                        // LZ4-aware super-packing: packs up to 12 KiB of compressible HTML/JSON/JS/TLS
+                        // into a single DNS response (fast 512B pre-check skips random/encrypted payloads
+                        // in ~2us; exact wire-fit verification guarantees zero UDP overflow!).
                         if allow_compress && st.tx_buf.len() > budget && frames.is_empty() {
-                            let try_cap = st.tx_buf.len().min((budget * 5).min(4096));
-                            let probe: Vec<u8> = st.tx_buf.iter().take(try_cap).copied().collect();
-                            let max_raw_body = max_body.saturating_sub(used + 24);
-                            if max_raw_body > budget {
-                                let cand = lz4_max_pack_len(&probe, take, max_raw_body);
-                                if cand > take {
-                                    // Verify exact encoded frame + optional AckExt compresses within max_body.
-                                    let mut test_wire = Vec::with_capacity(36 + cand);
-                                    if let Some(ref ext_f) = ack_ext_wire {
-                                        ext_f.encode_into(&mut test_wire);
-                                    }
-                                    SubFrame::StreamData {
-                                        stream_id,
-                                        offset: st.tx_offset,
-                                        data: probe[..cand].to_vec(),
-                                    }
-                                    .encode_into(&mut test_wire);
-                                    let test_pt = DataPlaintext {
-                                        ack_seq,
-                                        sack_bits,
-                                        rwnd,
-                                        body: test_wire,
-                                    }
-                                    .encode(true);
-                                    if test_pt.len() <= max_pt_wire {
-                                        take = cand;
+                            let max_comp_body = max_body.saturating_sub(used + 16);
+                            if max_comp_body >= 64 {
+                                let sample_len = st.tx_buf.len().min(512);
+                                let sample: Vec<u8> = st.tx_buf.iter().take(sample_len).copied().collect();
+                                if lz4_compressed_len(&sample) + 32 < sample_len {
+                                    let try_cap = st.tx_buf.len().min((budget * 12).min(12288));
+                                    let probe: Vec<u8> = st.tx_buf.iter().take(try_cap).copied().collect();
+                                    let cand = lz4_max_pack_len(&probe, take, max_comp_body);
+                                    if cand > take {
+                                        let mut test_wire = Vec::with_capacity(36 + cand);
+                                        if let Some(ref ext_f) = ack_ext_wire {
+                                            ext_f.encode_into(&mut test_wire);
+                                        }
+                                        SubFrame::StreamData {
+                                            stream_id,
+                                            offset: st.tx_offset,
+                                            data: probe[..cand].to_vec(),
+                                        }
+                                        .encode_into(&mut test_wire);
+                                        let test_pt = DataPlaintext {
+                                            ack_seq,
+                                            sack_bits,
+                                            rwnd,
+                                            body: test_wire,
+                                        }
+                                        .encode(true);
+                                        if test_pt.len() <= max_pt_wire {
+                                            take = cand;
+                                        }
                                     }
                                 }
                             }

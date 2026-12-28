@@ -193,7 +193,7 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Speed Engine: MAX Multi-AIMD (cwnd 6–32/node · 256-win · parallel Q253 probe · auto-split ARQ)",
+                text = "Speed Engine: TURBO Multi-AIMD (cwnd 10–64/node · weighted parallel striping · 12KB LZ4 pack · zero-sleep TUN)",
                 color = SignalColors.Coffee,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace

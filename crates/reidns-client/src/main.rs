@@ -30,7 +30,7 @@ fn print_help() {
              --carrier <auto|txt|null|svcb|https|cname|aaaa|a>\n\
              --enc <base36|base32>\n\
              --mode <speed|stealth>\n\
-             --pipeline <128>             Max concurrent DNS queries in flight (1-128)\n\
+             --pipeline <192>             Max concurrent DNS queries in flight (1-192)\n\
              --idle-poll-ms <450>         Idle long-poll keepalive interval\n\
              --iran-safe                  Conservative mode (QNAME=101, ANS=512, stealth)\n\
              --tcp-dns                    Use RFC 1035 TCP/53 framing\n\
@@ -85,7 +85,7 @@ async fn cmd_run(args: &[String]) -> Result<(), String> {
         mode: flag_val(args, "--mode").unwrap_or_default(),
         pipeline: flag_val(args, "--pipeline")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(128),
+            .unwrap_or(192),
         idle_poll_ms: flag_val(args, "--idle-poll-ms")
             .and_then(|s| s.parse().ok())
             .unwrap_or(450),

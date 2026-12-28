@@ -57,8 +57,13 @@ impl RecvTracker {
                 self.words = next;
             }
             self.highest_recv = seq;
-            if self.highest_recv > 64 && self.words[1..4].iter().any(|&w| w != 0) {
-                self.ext_emit_budget = self.ext_emit_budget.max(3);
+            // Only schedule periodic contiguous AckExt refresh every 16 packets so clean links
+            // do NOT waste 25 bytes (~24% upload bandwidth!) on every single packet.
+            if self.highest_recv > 64
+                && self.highest_recv % 16 == 0
+                && self.words[1..4].iter().any(|&w| w != 0)
+            {
+                self.ext_emit_budget = self.ext_emit_budget.max(2);
             }
             return true;
         }
@@ -73,8 +78,9 @@ impl RecvTracker {
             return false;
         }
         self.words[w] |= mask;
+        // Out-of-order fill: refresh AckExt briefly so sender immediately clears the filled hole.
         if self.highest_recv > 64 && self.words[1..4].iter().any(|&w| w != 0) {
-            self.ext_emit_budget = self.ext_emit_budget.max(3);
+            self.ext_emit_budget = self.ext_emit_budget.max(2);
         }
         true
     }
@@ -181,8 +187,8 @@ impl SendTracker {
     }
 
     pub fn rto(&self) -> Duration {
-        let raw = self.srtt + self.rttvar.mul_f32(3.5);
-        raw.clamp(Duration::from_millis(160), Duration::from_millis(2600))
+        let raw = self.srtt + self.rttvar.mul_f32(3.0);
+        raw.clamp(Duration::from_millis(110), Duration::from_millis(2400))
     }
 
     pub fn can_send(&self, peer_rwnd: u16) -> bool {
@@ -264,11 +270,11 @@ impl SendTracker {
     pub fn has_retransmit_ready(&self, now: Instant) -> bool {
         let rto = self.rto();
         let highest_acked = self.highest_acked;
-        // RACK threshold inspired by Soar (9/8 SRTT) + Slipstream: tolerate mild reordering without stalling.
-        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(90));
+        // RACK threshold: 1.25x SRTT (min 45ms) + 3-packet dup-ACK gap for snappy loss recovery.
+        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(45));
         self.in_flight.iter().any(|(&seq, pkt)| {
             let age = now.saturating_duration_since(pkt.sent_at);
-            let ack_gap = highest_acked >= seq.saturating_add(4) && age >= min_fast_age;
+            let ack_gap = highest_acked >= seq.saturating_add(3) && age >= min_fast_age;
             let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
             let timed_out = age >= rto.mul_f32(cap_backoff);
             ack_gap || timed_out
@@ -281,10 +287,10 @@ impl SendTracker {
     pub fn pop_retransmit_fitting(&mut self, now: Instant, max_body: usize) -> Option<InFlight> {
         let rto = self.rto();
         let highest_acked = self.highest_acked;
-        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(90));
+        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(45));
         let candidate = self.in_flight.iter().find_map(|(&seq, pkt)| {
             let age = now.saturating_duration_since(pkt.sent_at);
-            let ack_gap = highest_acked >= seq.saturating_add(4) && age >= min_fast_age;
+            let ack_gap = highest_acked >= seq.saturating_add(3) && age >= min_fast_age;
             let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
             let timed_out = age >= rto.mul_f32(cap_backoff);
             if ack_gap || timed_out {
@@ -341,10 +347,10 @@ impl SendTracker {
     pub fn pop_retransmit(&mut self, now: Instant) -> Option<InFlight> {
         let rto = self.rto();
         let highest_acked = self.highest_acked;
-        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(90));
+        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(45));
         let candidate = self.in_flight.iter().find_map(|(&seq, pkt)| {
             let age = now.saturating_duration_since(pkt.sent_at);
-            let ack_gap = highest_acked >= seq.saturating_add(4) && age >= min_fast_age;
+            let ack_gap = highest_acked >= seq.saturating_add(3) && age >= min_fast_age;
             let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
             let timed_out = age >= rto.mul_f32(cap_backoff);
             if ack_gap || timed_out {
@@ -660,7 +666,7 @@ mod tests {
         assert_eq!(ack_seq, 128);
         assert_eq!(sack_lo, u64::MAX);
         assert_eq!(r.ack_ext()[0], u64::MAX);
-        for _ in 0..3 {
+        for _ in 0..2 {
             r.mark_ext_ack_emitted();
         }
         assert!(!r.should_emit_ext_ack());

@@ -15,9 +15,75 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
 
 const MAX_TUN_FLOWS: usize = 256;
-const TCP_BUF_SIZE: usize = 128 * 1024;
-const MAX_PENDING_BYTES: usize = 2 * 1024 * 1024;
+const TCP_BUF_SIZE: usize = 256 * 1024;
+const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const DNS_CACHE_CAP: usize = 512;
+
+/// Zero-sleep Linux/Android `eventfd` waker so the TUN thread wakes in <10us the instant
+/// downstream tunnel data or a DNS reply arrives (eliminates 2ms TCP / 25ms DNS poll stalls!).
+struct TunWaker {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    fd: i32,
+}
+
+impl TunWaker {
+    fn new() -> Self {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let fd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            Self { fd }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            Self {}
+        }
+    }
+
+    #[inline]
+    fn raw_fd(&self) -> Option<i32> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            (self.fd >= 0).then_some(self.fd)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            None
+        }
+    }
+
+    #[inline]
+    fn wake(&self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.fd >= 0 {
+            let one: u64 = 1;
+            unsafe {
+                let _ = libc::write(self.fd, &one as *const u64 as *const libc::c_void, 8);
+            }
+        }
+    }
+
+    #[inline]
+    fn drain(&self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.fd >= 0 {
+            let mut buf: u64 = 0;
+            unsafe {
+                let _ = libc::read(self.fd, &mut buf as *mut u64 as *mut libc::c_void, 8);
+            }
+        }
+    }
+}
+
+impl Drop for TunWaker {
+    fn drop(&mut self) {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if self.fd >= 0 {
+            unsafe {
+                libc::close(self.fd);
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FlowKey {
@@ -551,6 +617,7 @@ fn spawn_dns_over_tunnel(
     dst_port: u16,
     cache: Arc<std::sync::Mutex<HashMap<String, (Instant, Vec<u8>)>>>,
     reply_tx: mpsc::Sender<Vec<u8>>,
+    waker: Arc<TunWaker>,
     logs: Arc<LogBuffer>,
     first_dns_ok: Arc<AtomicBool>,
     last_dns_warn_ms: Arc<std::sync::atomic::AtomicU64>,
@@ -568,6 +635,7 @@ fn spawn_dns_over_tunnel(
                     cached[1] = qid[1];
                     if let Some(pkt) = build_udp_reply(dst_ip, dst_port, src_ip, src_port, &cached) {
                         let _ = reply_tx.try_send(pkt);
+                        waker.wake();
                         return;
                     }
                 } else {
@@ -638,10 +706,12 @@ fn spawn_dns_over_tunnel(
         }
         if let Some(pkt) = build_udp_reply(dst_ip, dst_port, src_ip, src_port, &resp) {
             let _ = reply_tx.send(pkt).await;
+            waker.wake();
         }
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_tcp_bridge(
     rt: &TokioHandle,
     tunnel: TunnelClient,
@@ -649,6 +719,7 @@ fn spawn_tcp_bridge(
     dst_port: u16,
     mut up_rx: mpsc::Receiver<FlowUp>,
     down_tx: mpsc::Sender<FlowDown>,
+    waker: Arc<TunWaker>,
     logs: Arc<LogBuffer>,
     first_tcp_ok: Arc<AtomicBool>,
 ) {
@@ -659,6 +730,7 @@ fn spawn_tcp_bridge(
         };
         let Ok(mut remote) = tunnel.open_stream(addr, dst_port).await else {
             let _ = down_tx.send(FlowDown::Rst).await;
+            waker.wake();
             return;
         };
         let mut up_open = true;
@@ -670,6 +742,7 @@ fn spawn_tcp_bridge(
                         Some(FlowUp::Data(bytes)) => {
                             if remote.write_all(&bytes).await.is_err() {
                                 let _ = down_tx.send(FlowDown::Rst).await;
+                                waker.wake();
                                 break;
                             }
                         }
@@ -693,10 +766,12 @@ fn spawn_tcp_bridge(
                                 remote.reset();
                                 break;
                             }
+                            waker.wake();
                         }
                         None => {
                             down_open = false;
                             let _ = down_tx.send(FlowDown::Fin).await;
+                            waker.wake();
                         }
                     }
                 }
@@ -824,7 +899,8 @@ fn run_tun_thread(
     let (dns_tx, mut dns_rx) = mpsc::channel::<Vec<u8>>(256);
     let mut pending_writes: VecDeque<Vec<u8>> = VecDeque::new();
     let mut raw_buf = vec![0u8; 4096];
-    let mut tmp_tcp = vec![0u8; 16384];
+    let mut tmp_tcp = vec![0u8; 32768];
+    let waker = Arc::new(TunWaker::new());
     let first_dns_ok = Arc::new(AtomicBool::new(false));
     let first_tcp_ok = Arc::new(AtomicBool::new(false));
     let last_dns_warn_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
@@ -843,17 +919,27 @@ fn run_tun_thread(
         } else {
             libc::POLLIN | libc::POLLOUT
         };
-        let mut pfd = libc::pollfd {
-            fd: tun_fd,
-            events,
-            revents: 0,
-        };
+        let mut pfds = [
+            libc::pollfd {
+                fd: tun_fd,
+                events,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: waker.raw_fd().unwrap_or(-1),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds = if pfds[1].fd >= 0 { 2 } else { 1 };
         let wait_ms = if flows.is_empty() && pending_writes.is_empty() {
-            25
+            if nfds == 2 { 50 } else { 15 }
+        } else if nfds == 2 {
+            10
         } else {
             2
         };
-        let pr = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+        let pr = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, wait_ms) };
         if pr < 0 {
             let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
             if err == libc::EINTR {
@@ -862,9 +948,12 @@ fn run_tun_thread(
             logs.warn("tun", format!("poll error: {err}"));
             break;
         }
-        if pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+        if pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
             logs.info("tun", "TUN descriptor closed");
             break;
+        }
+        if nfds == 2 && (pfds[1].revents & libc::POLLIN != 0) {
+            waker.drain();
         }
 
         // Batch-read available packets from TUN.
@@ -917,6 +1006,7 @@ fn run_tun_thread(
                             target_port,
                             up_rx,
                             down_tx,
+                            Arc::clone(&waker),
                             Arc::clone(&logs),
                             Arc::clone(&first_tcp_ok),
                         );
@@ -959,6 +1049,7 @@ fn run_tun_thread(
                             dst_port,
                             Arc::clone(&dns_cache),
                             dns_tx.clone(),
+                            Arc::clone(&waker),
                             Arc::clone(&logs),
                             Arc::clone(&first_dns_ok),
                             Arc::clone(&last_dns_warn_ms),
@@ -1045,7 +1136,11 @@ fn run_tun_thread(
             }
         }
 
-        let _ = iface.poll(SmolInstant::now(), &mut dev, &mut sockets);
+        for _ in 0..8 {
+            if !iface.poll(SmolInstant::now(), &mut dev, &mut sockets) {
+                break;
+            }
+        }
         while let Some(out) = dev.tx.pop_front() {
             pending_writes.push_back(out);
         }

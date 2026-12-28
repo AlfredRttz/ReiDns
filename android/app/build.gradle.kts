@@ -19,7 +19,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = (project.findProperty("reidnsVersionCode") as? String)?.toIntOrNull() ?: 1
-        versionName = "0.6.4"
+        versionName = "0.6.5"
 
         ndk {
             when (abiSplitFilter) {
