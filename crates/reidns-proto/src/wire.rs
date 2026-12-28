@@ -86,6 +86,17 @@ impl Carrier {
 
     /// Safe maximum raw tunnel payload bytes carried in a single DNS response under `max_udp_msg`.
     pub fn max_response_payload(self, max_udp_msg: usize, qname_wire_len: usize, enc: LabelEncoding) -> usize {
+        self.max_response_payload_indexed(max_udp_msg, qname_wire_len, enc, false)
+    }
+
+    /// Exact safe maximum raw tunnel payload bytes accounting for 1-byte per-RR chunk indices on `AAAA`/`A`.
+    pub fn max_response_payload_indexed(
+        self,
+        max_udp_msg: usize,
+        qname_wire_len: usize,
+        enc: LabelEncoding,
+        indexed_addrs: bool,
+    ) -> usize {
         // Header (12) + Question (qname + 4) + Answer prefix (ptr 2 + type 2 + class 2 + ttl 4 + rdlen 2 = 12) + OPT (11)
         let overhead = 12 + qname_wire_len + 4 + 12 + 11;
         if max_udp_msg <= overhead + 8 {
@@ -115,13 +126,17 @@ impl Carrier {
             }
             Carrier::Aaaa => {
                 // Each AAAA RR costs 12B header + 16B RDATA = 28B; first 2B store payload length.
+                // Indexed mode reserves 1B per RR for chunk index (15B data/RR instead of 16B).
                 let rrs = ((avail + 12) / 28).min(32);
-                (rrs * 16).saturating_sub(2)
+                let per_rr = if indexed_addrs { 15 } else { 16 };
+                (rrs * per_rr).saturating_sub(2)
             }
             Carrier::A => {
                 // Each A RR costs 12B header + 4B RDATA = 16B; first 2B store payload length.
+                // Indexed mode reserves 1B per RR for chunk index (3B data/RR instead of 4B).
                 let rrs = ((avail + 12) / 16).min(32);
-                (rrs * 4).saturating_sub(2)
+                let per_rr = if indexed_addrs { 3 } else { 4 };
+                (rrs * per_rr).saturating_sub(2)
             }
         }
     }
@@ -860,6 +875,74 @@ mod tests {
             parse_data_response(&resp, 0x7777, LabelEncoding::Base36).unwrap(),
             cname_down
         );
+    }
+
+    #[test]
+    fn indexed_max_response_payload_never_overflows_udp_limit() {
+        let up = b"probe-upstream-1234567890";
+        for max_udp in [512usize, 680, 900, 1232] {
+            for carrier in [
+                Carrier::Txt,
+                Carrier::Null,
+                Carrier::Svcb,
+                Carrier::Https,
+                Carrier::Aaaa,
+                Carrier::A,
+                Carrier::Cname,
+            ] {
+                let qbytes = build_query(
+                    0x1234,
+                    "t.example.com",
+                    up,
+                    carrier,
+                    LabelEncoding::Base36,
+                    max_udp as u16,
+                    false,
+                )
+                .unwrap();
+                let q = parse_query(&qbytes).unwrap();
+                let qlen = q.qname_wire_end - 12;
+                for indexed in [false, true] {
+                    let cap = carrier.max_response_payload_indexed(
+                        max_udp,
+                        qlen,
+                        LabelEncoding::Base36,
+                        indexed,
+                    );
+                    if cap == 0 {
+                        continue;
+                    }
+                    let payload = vec![0xABu8; cap];
+                    let resp = build_data_response_indexed(
+                        &q,
+                        carrier,
+                        &payload,
+                        LabelEncoding::Base36,
+                        max_udp as u16,
+                        indexed,
+                    )
+                    .unwrap();
+                    assert!(
+                        resp.len() <= max_udp,
+                        "carrier {:?} indexed={} max_udp={}: resp len {} > {}",
+                        carrier,
+                        indexed,
+                        max_udp,
+                        resp.len(),
+                        max_udp
+                    );
+                    let got = parse_data_response_verified(
+                        &resp,
+                        0x1234,
+                        Some(&q.qname),
+                        LabelEncoding::Base36,
+                        indexed,
+                    )
+                    .unwrap();
+                    assert_eq!(got, payload);
+                }
+            }
+        }
     }
 
     #[test]

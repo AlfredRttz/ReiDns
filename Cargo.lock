@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "reidns-bench"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "rand_core",
  "reidns-proto",
@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "reidns-client"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "base64",
  "blake3",
@@ -558,12 +558,13 @@ dependencies = [
  "serde",
  "serde_json",
  "smoltcp",
+ "socket2 0.5.10",
  "tokio",
 ]
 
 [[package]]
 name = "reidns-proto"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "base64",
  "blake3",
@@ -577,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "reidns-server"
-version = "0.6.3"
+version = "0.6.4"
 dependencies = [
  "base64",
  "blake3",

@@ -802,6 +802,21 @@ fn run_tun_thread(
         tx: VecDeque::new(),
         mtu,
     };
+    let tun_peer_v4 = if cfg.tun_ipv4.octets()[3] == 1 {
+        Ipv4Addr::new(
+            cfg.tun_ipv4.octets()[0],
+            cfg.tun_ipv4.octets()[1],
+            cfg.tun_ipv4.octets()[2],
+            2,
+        )
+    } else {
+        Ipv4Addr::new(
+            cfg.tun_ipv4.octets()[0],
+            cfg.tun_ipv4.octets()[1],
+            cfg.tun_ipv4.octets()[2],
+            1,
+        )
+    };
     let mut iface = make_iface(&mut dev, cfg.tun_ipv4, cfg.tun_ipv6);
     let mut sockets = SocketSet::new(vec![]);
     let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
@@ -888,11 +903,18 @@ fn run_tun_thread(
                         let handle = sockets.add(sock);
                         let (up_tx, up_rx) = mpsc::channel(256);
                         let (down_tx, down_rx) = mpsc::channel(256);
+                        let (target_ip, target_port) =
+                            if key.dst_port == 53 && key.dst_ip == IpAddr::V4(tun_peer_v4) {
+                                // Redirect TCP/53 fallback queries aimed at virtual TUN DNS (10.77.0.1) to remote_dns!
+                                (cfg.remote_dns.ip(), cfg.remote_dns.port())
+                            } else {
+                                (key.dst_ip, key.dst_port)
+                            };
                         spawn_tcp_bridge(
                             &rt,
                             tunnel.clone(),
-                            key.dst_ip,
-                            key.dst_port,
+                            target_ip,
+                            target_port,
                             up_rx,
                             down_tx,
                             Arc::clone(&logs),
@@ -959,15 +981,18 @@ fn run_tun_thread(
             let sock = sockets.get_mut::<tcp::Socket>(flow.handle);
             flow.flush_up(sock, &logs);
 
-            if sock.can_recv() {
-                if let Ok(n) = sock.recv_slice(&mut tmp_tcp) {
-                    if n > 0 {
+            // Drain ALL buffered upstream bytes before checking CloseWait/Fin so uploads >16KiB are never truncated!
+            while sock.can_recv() {
+                match sock.recv_slice(&mut tmp_tcp) {
+                    Ok(n) if n > 0 => {
                         flow.enqueue_up(FlowUp::Data(tmp_tcp[..n].to_vec()), sock, &logs);
                     }
+                    _ => break,
                 }
             }
 
             if !flow.up_fin_sent
+                && !sock.can_recv()
                 && matches!(
                     sock.state(),
                     tcp::State::CloseWait | tcp::State::LastAck | tcp::State::Closed

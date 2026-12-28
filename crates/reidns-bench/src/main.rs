@@ -325,7 +325,17 @@ async fn run_carrier_bench(
                                         );
                                         if let Some((gid, sidx)) = fec_tag {
                                             let stripped = encode_subframes(&normal);
-                                            fec_dec.insert_data(gid, sidx, &stripped);
+                                            for rec in fec_dec.insert_data(gid, sidx, &stripped) {
+                                                fec_rec_count += 1;
+                                                if let Ok(rframes) = decode_subframes(&rec) {
+                                                    for rf in rframes {
+                                                        if let SubFrame::StreamData { offset, data, .. } = rf {
+                                                            let (c, _) = reasm.push(offset, &data);
+                                                            received.extend_from_slice(&c);
+                                                        }
+                                                    }
+                                                }
+                                            }
                                         }
                                         for f in normal {
                                             if let SubFrame::StreamData { offset, data, .. } = f {

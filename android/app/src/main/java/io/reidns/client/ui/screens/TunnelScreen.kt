@@ -356,11 +356,11 @@ fun TunnelScreen(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = if (telemetry.isConnected) {
-                        "LOCKED · $uptime · ${telemetry.activeResolver.ifBlank { resolvers.firstOrNull().orEmpty() }}"
+                        "MULTI-AIMD · $uptime · ${telemetry.activeResolver.ifBlank { resolvers.firstOrNull().orEmpty() }}"
                     } else if (telemetry.isBusy) {
                         "${stateLabel.lowercase().replaceFirstChar { it.uppercase() }} across $candidateCount candidate(s)…"
                     } else {
-                        "$candidateCount IPs ($candidateSourceName) · Locked-Primary"
+                        "$candidateCount IPs ($candidateSourceName) · Multi-AIMD"
                     },
                     color = SignalColors.TextSecondary,
                     fontSize = 11.sp,

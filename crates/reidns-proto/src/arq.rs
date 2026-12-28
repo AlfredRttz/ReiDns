@@ -1,5 +1,5 @@
 use crate::fec::{adaptive_fec_params, encode_parity};
-use crate::frame::SubFrame;
+use crate::frame::{split_subframes_for_mtu, SubFrame};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ pub struct InFlight {
 pub struct RecvTracker {
     pub highest_recv: u32,
     words: [u64; 4],
+    ext_emit_budget: u8,
 }
 
 impl RecvTracker {
@@ -34,6 +35,7 @@ impl RecvTracker {
         if self.highest_recv == 0 {
             self.highest_recv = seq;
             self.words = [1, 0, 0, 0];
+            self.ext_emit_budget = 0;
             return true;
         }
         if seq > self.highest_recv {
@@ -55,6 +57,9 @@ impl RecvTracker {
                 self.words = next;
             }
             self.highest_recv = seq;
+            if self.highest_recv > 64 && self.words[1..4].iter().any(|&w| w != 0) {
+                self.ext_emit_budget = self.ext_emit_budget.max(3);
+            }
             return true;
         }
         let diff = self.highest_recv - seq;
@@ -68,6 +73,9 @@ impl RecvTracker {
             return false;
         }
         self.words[w] |= mask;
+        if self.highest_recv > 64 && self.words[1..4].iter().any(|&w| w != 0) {
+            self.ext_emit_budget = self.ext_emit_budget.max(3);
+        }
         true
     }
 
@@ -79,10 +87,23 @@ impl RecvTracker {
         [self.words[1], self.words[2], self.words[3]]
     }
 
-    /// True only when packets in `64..255` behind `highest_recv` have non-trivial SACK bits
-    /// (avoids emitting `SubFrame::AckExt` when the window is clean/contiguous!).
+    /// True when packets in `64..255` behind `highest_recv` have non-trivial SACK holes.
     pub fn has_ext_gaps(&self) -> bool {
         self.highest_recv > 64 && self.words[1..4].iter().any(|&w| w != u64::MAX && w != 0)
+    }
+
+    /// True whenever `SubFrame::AckExt` should be emitted on the wire: covers both actual gaps
+    /// AND full contiguous 64-bit blocks (`u64::MAX`) when pipeline > 64 so earlier ACKs lost in
+    /// transit never cause spurious fast-retransmit storms.
+    pub fn should_emit_ext_ack(&self) -> bool {
+        self.has_ext_gaps()
+            || (self.highest_recv > 64
+                && self.ext_emit_budget > 0
+                && self.words[1..4].iter().any(|&w| w != 0))
+    }
+
+    pub fn mark_ext_ack_emitted(&mut self) {
+        self.ext_emit_budget = self.ext_emit_budget.saturating_sub(1);
     }
 }
 
@@ -252,6 +273,68 @@ impl SendTracker {
             let timed_out = age >= rto.mul_f32(cap_backoff);
             ack_gap || timed_out
         })
+    }
+
+    /// Returns the oldest packet requiring retransmission, splitting oversized `StreamData`
+    /// batches cleanly when the active carrier/EDNS/QNAME shrunk below `rt.body.len()`.
+    /// Guarantees no stream can ever permanently wedge after carrier rotation or QNAME narrowing.
+    pub fn pop_retransmit_fitting(&mut self, now: Instant, max_body: usize) -> Option<InFlight> {
+        let rto = self.rto();
+        let highest_acked = self.highest_acked;
+        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(90));
+        let candidate = self.in_flight.iter().find_map(|(&seq, pkt)| {
+            let age = now.saturating_duration_since(pkt.sent_at);
+            let ack_gap = highest_acked >= seq.saturating_add(4) && age >= min_fast_age;
+            let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
+            let timed_out = age >= rto.mul_f32(cap_backoff);
+            if ack_gap || timed_out {
+                Some(seq)
+            } else {
+                None
+            }
+        })?;
+        let mut pkt = self.in_flight.remove(&candidate)?;
+        if pkt.body.len() <= max_body {
+            pkt.sent_at = now;
+            pkt.retries += 1;
+            self.retransmits += 1;
+            self.loss_ewma = (self.loss_ewma * 0.94 + 0.06).min(0.6);
+            return Some(pkt);
+        }
+        if let Some(mut chunks) = split_subframes_for_mtu(&pkt.body, max_body) {
+            if !chunks.is_empty() {
+                let first = chunks.remove(0);
+                // Re-queue remaining split fragments with an expired `sent_at` so they transmit
+                // on the very next packets without waiting another full RTO!
+                let immediate_at = now
+                    .checked_sub(Duration::from_secs(10))
+                    .unwrap_or(now);
+                for rem in chunks {
+                    let rseq = self.alloc_seq();
+                    self.in_flight.insert(
+                        rseq,
+                        InFlight {
+                            seq: rseq,
+                            body: rem,
+                            sent_at: immediate_at,
+                            retries: pkt.retries,
+                        },
+                    );
+                }
+                pkt.body = first;
+                pkt.sent_at = now;
+                pkt.retries += 1;
+                self.retransmits += 1;
+                self.loss_ewma = (self.loss_ewma * 0.94 + 0.06).min(0.6);
+                return Some(pkt);
+            }
+            // Packet only contained metadata (FecTag/AckExt) — safe to drop cleanly.
+            return None;
+        }
+        // Unsplittable frame (e.g. long domain StreamOpen on a narrow QNAME slot): put back
+        // untouched (without burning retry count or spiking loss!) so a wider slot can carry it.
+        self.in_flight.insert(candidate, pkt);
+        None
     }
 
     /// Returns the oldest packet requiring retransmission (RACK-style time+gap check or RTO expiry).
@@ -562,5 +645,55 @@ mod tests {
         assert_eq!(s.in_flight.len(), 1);
         s.on_ack(new_seq, 0b1, t0 + Duration::from_millis(150));
         assert!(s.in_flight.is_empty());
+    }
+
+    #[test]
+    fn recv_tracker_emits_ext_ack_on_contiguous_128_window() {
+        let mut r = RecvTracker::default();
+        for seq in 1..=128 {
+            assert!(r.record(seq));
+        }
+        // All 64 packets in words[1] are received (u64::MAX): old has_ext_gaps() returned false,
+        // starving senders with pipeline > 64! should_emit_ext_ack() MUST return true.
+        assert!(r.should_emit_ext_ack());
+        let (ack_seq, sack_lo) = r.ack_state();
+        assert_eq!(ack_seq, 128);
+        assert_eq!(sack_lo, u64::MAX);
+        assert_eq!(r.ack_ext()[0], u64::MAX);
+        for _ in 0..3 {
+            r.mark_ext_ack_emitted();
+        }
+        assert!(!r.should_emit_ext_ack());
+    }
+
+    #[test]
+    fn pop_retransmit_fitting_splits_oversized_stream_data_losslessly() {
+        use crate::frame::{decode_subframes, encode_subframes};
+        let mut s = SendTracker::new_with_rtt(false, 64, Duration::from_millis(50));
+        let t0 = Instant::now();
+        let big_payload: Vec<u8> = (0..180u8).collect();
+        let body = encode_subframes(&[SubFrame::StreamData {
+            stream_id: 9,
+            offset: 100,
+            data: big_payload.clone(),
+        }]);
+        let seq = s.alloc_seq();
+        s.record_sent(seq, body, t0);
+
+        // Carrier/QNAME shrank to max_body = 40 bytes -> must split losslessly across multiple packets!
+        let mut reasm = StreamReassembler::default();
+        let t1 = t0 + Duration::from_secs(2);
+        let mut out_bytes = Vec::new();
+        while let Some(rt) = s.pop_retransmit_fitting(t1, 40) {
+            assert!(rt.body.len() <= 40, "split retransmit exceeded max_body: {}", rt.body.len());
+            for f in decode_subframes(&rt.body).unwrap() {
+                if let SubFrame::StreamData { stream_id, offset, data } = f {
+                    assert_eq!(stream_id, 9);
+                    let (c, _) = reasm.push(offset - 100, &data);
+                    out_bytes.extend_from_slice(&c);
+                }
+            }
+        }
+        assert_eq!(out_bytes, big_payload);
     }
 }

@@ -182,7 +182,9 @@ struct FecGroup {
 impl FecDecoder {
     const MAX_GROUPS: usize = 32;
 
-    pub fn insert_data(&mut self, group_id: u16, shard_idx: u8, payload: &[u8]) {
+    /// Inserts a data shard and returns any newly reconstructed missing data shards when parity
+    /// arrived ahead of this data shard (common under multi-resolver parallel striping).
+    pub fn insert_data(&mut self, group_id: u16, shard_idx: u8, payload: &[u8]) -> Vec<Vec<u8>> {
         self.evict_if_full(group_id);
         let g = self.groups.entry(group_id).or_insert_with(|| FecGroup {
             data_shards: 0,
@@ -192,7 +194,7 @@ impl FecDecoder {
             recovered: false,
         });
         if g.recovered {
-            return;
+            return Vec::new();
         }
         // Prefix each data shard with 2-byte original length so variable-size sub-frames survive padding.
         let mut framed = Vec::with_capacity(2 + payload.len());
@@ -200,6 +202,7 @@ impl FecDecoder {
         framed.extend_from_slice(payload);
         g.max_len = g.max_len.max(framed.len());
         g.shards.entry(shard_idx as usize).or_insert((payload.len(), framed));
+        Self::try_reconstruct_group(g)
     }
 
     /// Inserts a parity shard and returns reconstructed **missing** data shard payloads if solvable.
@@ -233,7 +236,15 @@ impl FecDecoder {
         g.shards
             .entry(k + parity_idx as usize)
             .or_insert_with(|| (parity_bytes.len(), parity_bytes.to_vec()));
+        Self::try_reconstruct_group(g)
+    }
 
+    fn try_reconstruct_group(g: &mut FecGroup) -> Vec<Vec<u8>> {
+        if g.recovered || g.data_shards == 0 || g.parity_shards == 0 {
+            return Vec::new();
+        }
+        let k = g.data_shards;
+        let m = g.parity_shards;
         let have_data = (0..k).filter(|i| g.shards.contains_key(i)).count();
         if have_data == k {
             g.recovered = true;
@@ -325,12 +336,22 @@ mod tests {
         let parity = encode_parity(&refs, 2).unwrap();
 
         let mut dec = FecDecoder::default();
-        dec.insert_data(7, 0, payloads[0]);
-        dec.insert_data(7, 2, payloads[2]);
+        assert!(dec.insert_data(7, 0, payloads[0]).is_empty());
+        assert!(dec.insert_data(7, 2, payloads[2]).is_empty());
         assert!(dec.insert_parity(7, 4, 2, 0, &parity[0]).is_empty());
         let recovered = dec.insert_parity(7, 4, 2, 1, &parity[1]);
         assert_eq!(recovered.len(), 2);
         assert!(recovered.iter().any(|p| p.as_slice() == payloads[1]));
         assert!(recovered.iter().any(|p| p.as_slice() == payloads[3]));
+
+        // Also verify parity arriving BEFORE the final needed data shard triggers recovery!
+        let mut dec2 = FecDecoder::default();
+        assert!(dec2.insert_parity(8, 4, 2, 0, &parity[0]).is_empty());
+        assert!(dec2.insert_parity(8, 4, 2, 1, &parity[1]).is_empty());
+        assert!(dec2.insert_data(8, 0, payloads[0]).is_empty());
+        let rec2 = dec2.insert_data(8, 3, payloads[3]);
+        assert_eq!(rec2.len(), 2);
+        assert!(rec2.iter().any(|p| p.as_slice() == payloads[1]));
+        assert!(rec2.iter().any(|p| p.as_slice() == payloads[2]));
     }
 }

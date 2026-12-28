@@ -105,12 +105,13 @@ class ReiDnsService : VpnService() {
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var startJob: Job? = null
     private var monitorJob: Job? = null
     private var netDebounceJob: Job? = null
     private var tunPfd: ParcelFileDescriptor? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private val activeNetId = AtomicLong(-1L)
-    private val lostPrevNet = AtomicLong(-1L)
+    private val availableNets = java.util.Collections.synchronizedSet(HashSet<Long>())
 
     override fun onCreate() {
         super.onCreate()
@@ -124,6 +125,8 @@ class ReiDnsService : VpnService() {
         when (intent?.action) {
             ACTION_STOP -> {
                 repo.saveSettings(repo.loadSettings().copy(shouldAutoResume = false))
+                startJob?.cancel()
+                startJob = null
                 stopEngine()
                 stopSelf()
                 return START_NOT_STICKY
@@ -152,8 +155,12 @@ class ReiDnsService : VpnService() {
         val startLabel = if (intent?.action == ACTION_RECONNECT) "Reconnecting ReiDns…" else "Finding live resolver…"
         promoteForeground(buildNotification(startLabel, "${candidates.size} candidates · ${profile.name}"))
 
-        scope.launch {
+        val prevJob = startJob
+        prevJob?.cancel()
+        startJob = scope.launch {
+            prevJob?.join()
             stopEngineOnly()
+            if (!isActive) return@launch
             if (!ReiDnsNative.loaded) {
                 updateNotification("Native core unavailable", ReiDnsNative.loadError)
                 stopSelf()
@@ -211,6 +218,10 @@ class ReiDnsService : VpnService() {
                     stopSelf()
                     return@launch
                 }
+                if (!isActive) {
+                    runCatching { pfd.close() }
+                    return@launch
+                }
                 pendingPfd = pfd
                 tunFd = pfd.detachFd()
                 pendingPfd = null
@@ -252,13 +263,13 @@ class ReiDnsService : VpnService() {
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     val nid = networkHandleOf(network)
+                    availableNets.add(nid)
                     val cur = activeNetId.get()
                     if (cur == -1L) {
                         activeNetId.set(nid)
                         return
                     }
-                    // Only reset if the previous active underlying network was actually lost.
-                    if (lostPrevNet.get() == cur && cur != nid) {
+                    if (cur != nid && !availableNets.contains(cur)) {
                         activeNetId.set(nid)
                         scheduleNetworkReset()
                     }
@@ -266,8 +277,15 @@ class ReiDnsService : VpnService() {
 
                 override fun onLost(network: Network) {
                     val nid = networkHandleOf(network)
+                    availableNets.remove(nid)
                     if (activeNetId.get() == nid) {
-                        lostPrevNet.set(nid)
+                        // If another non-VPN network (e.g. Wi-Fi came up before Cellular tore down)
+                        // is already available, switch immediately instead of waiting for 18s timeout!
+                        val replacement = synchronized(availableNets) { availableNets.firstOrNull() }
+                        if (replacement != null) {
+                            activeNetId.set(replacement)
+                            scheduleNetworkReset()
+                        }
                     }
                 }
             }
@@ -298,7 +316,7 @@ class ReiDnsService : VpnService() {
         val cb = netCallback ?: return
         netCallback = null
         activeNetId.set(-1L)
-        lostPrevNet.set(-1L)
+        availableNets.clear()
         runCatching {
             val cm = getSystemService(ConnectivityManager::class.java)
             cm?.unregisterNetworkCallback(cb)
@@ -366,12 +384,16 @@ class ReiDnsService : VpnService() {
     override fun onRevoke() {
         val app = application as ReiDnsApp
         app.repo.saveSettings(app.repo.loadSettings().copy(shouldAutoResume = false))
+        startJob?.cancel()
+        startJob = null
         stopEngine()
         stopSelf()
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        startJob?.cancel()
+        startJob = null
         stopEngine()
         scope.cancel()
         super.onDestroy()

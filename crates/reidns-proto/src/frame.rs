@@ -310,6 +310,75 @@ pub fn encode_subframes(frames: &[SubFrame]) -> Vec<u8> {
     out
 }
 
+/// Splits an encoded subframe batch into 1+ batches each fitting strictly within `max_body` bytes.
+/// Drops ephemeral per-packet metadata (`FecTag`, `AckExt`) and splits `StreamData` at exact byte
+/// offsets so retransmits survive carrier rotation (`TXT -> AAAA/A/CNAME`), EDNS step-down, and
+/// QNAME narrowing (`253 -> 101`) with zero stalled or lost stream bytes.
+pub fn split_subframes_for_mtu(raw_body: &[u8], max_body: usize) -> Option<Vec<Vec<u8>>> {
+    if raw_body.len() <= max_body {
+        return Some(vec![raw_body.to_vec()]);
+    }
+    let decoded = decode_subframes(raw_body).ok()?;
+    let mut pieces: Vec<SubFrame> = Vec::with_capacity(decoded.len() + 2);
+    for f in decoded {
+        match f {
+            SubFrame::FecTag { .. } | SubFrame::AckExt { .. } => {}
+            SubFrame::StreamData {
+                stream_id,
+                mut offset,
+                data,
+            } => {
+                if max_body <= 10 {
+                    return None;
+                }
+                let max_chunk = max_body - 9;
+                if data.is_empty() {
+                    pieces.push(SubFrame::StreamData {
+                        stream_id,
+                        offset,
+                        data,
+                    });
+                } else {
+                    for ch in data.chunks(max_chunk) {
+                        pieces.push(SubFrame::StreamData {
+                            stream_id,
+                            offset,
+                            data: ch.to_vec(),
+                        });
+                        offset = offset.saturating_add(ch.len() as u32);
+                    }
+                }
+            }
+            other => {
+                if other.encoded_len() > max_body {
+                    return None;
+                }
+                pieces.push(other);
+            }
+        }
+    }
+    if pieces.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut batches: Vec<Vec<u8>> = Vec::new();
+    let mut cur = Vec::new();
+    let mut cur_len = 0usize;
+    for p in pieces {
+        let need = p.encoded_len();
+        if cur_len > 0 && cur_len + need > max_body {
+            batches.push(encode_subframes(&cur));
+            cur.clear();
+            cur_len = 0;
+        }
+        cur_len += need;
+        cur.push(p);
+    }
+    if !cur.is_empty() {
+        batches.push(encode_subframes(&cur));
+    }
+    Some(batches)
+}
+
 pub fn decode_subframes(mut b: &[u8]) -> Result<Vec<SubFrame>> {
     let mut out = Vec::new();
     while !b.is_empty() {

@@ -193,7 +193,7 @@ fun SettingsScreen(
             }
             Spacer(Modifier.height(8.dp))
             Text(
-                text = "Speed Engine: MAX (fixed · pipe=128 · 256-win · auto Q101→Q253 · fast hedge failover)",
+                text = "Speed Engine: MAX Multi-AIMD (cwnd 6–32/node · 256-win · parallel Q253 probe · auto-split ARQ)",
                 color = SignalColors.Coffee,
                 fontSize = 11.sp,
                 fontFamily = FontFamily.Monospace

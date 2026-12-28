@@ -26,6 +26,16 @@ const STREAM_IN_BUF_CAP: usize = 2 * 1024 * 1024;
 const LEGACY_RWND_PKTS: u16 = 60;
 const EXT_RWND_PKTS: u16 = 256;
 const MAX_HELD_POLLS: usize = 128;
+const RESP_CACHE_CAP: usize = 64;
+
+pub enum ClientPktOutcome {
+    Processed {
+        had_work: bool,
+        seq: u32,
+        pkt_hash: [u8; 16],
+    },
+    CachedReply(Vec<u8>),
+}
 
 #[derive(Default)]
 pub struct ServerStats {
@@ -129,6 +139,10 @@ struct SessionInner {
     ctrl_queue: VecDeque<SubFrame>,
     /// FIFO queue of parked empty polls released oldest-first ONLY when outbound work exists.
     held_polls: VecDeque<oneshot::Sender<()>>,
+    /// Recent `(client_seq, pkt_hash16, encrypted_resp_payload)` ring so recursive resolver UDP
+    /// retries receive an immediate idempotent reply instead of silent drop / SERVFAIL.
+    resp_cache: VecDeque<(u32, [u8; 16], Vec<u8>)>,
+    ever_received_data: bool,
     closed: bool,
     need_ack: bool,
 }
@@ -248,6 +262,8 @@ impl Session {
                 ready_ring: VecDeque::new(),
                 ctrl_queue: VecDeque::new(),
                 held_polls: VecDeque::new(),
+                resp_cache: VecDeque::with_capacity(RESP_CACHE_CAP),
+                ever_received_data: false,
                 closed: false,
                 need_ack: false,
             }),
@@ -279,7 +295,31 @@ impl Session {
 
     pub async fn is_idle(&self, idle_limit: Duration) -> bool {
         let guard = self.inner.lock().await;
-        guard.closed || guard.last_seen.elapsed() > idle_limit
+        if guard.closed {
+            return true;
+        }
+        let limit = if guard.ever_received_data {
+            idle_limit
+        } else {
+            idle_limit.min(Duration::from_secs(20))
+        };
+        guard.last_seen.elapsed() > limit
+    }
+
+    pub async fn is_probe_stale(&self) -> bool {
+        let guard = self.inner.lock().await;
+        guard.closed || (!guard.ever_received_data && guard.last_seen.elapsed() >= Duration::from_secs(10))
+    }
+
+    pub async fn cache_response(&self, seq: u32, pkt_hash: [u8; 16], payload: Vec<u8>) {
+        let mut guard = self.inner.lock().await;
+        if guard.closed {
+            return;
+        }
+        if guard.resp_cache.len() >= RESP_CACHE_CAP {
+            guard.resp_cache.pop_front();
+        }
+        guard.resp_cache.push_back((seq, pkt_hash, payload));
     }
 
     pub async fn shutdown(&self) {
@@ -300,13 +340,16 @@ impl Session {
     }
 
     /// Processes a client `DATA` or `CLOSE` packet, dispatches sub-frames, and returns whether
-    /// the packet carried meaningful upstream work (versus a pure empty `POLL`).
-    pub async fn handle_client_packet(self: &Arc<Self>, pkt: &[u8]) -> Result<bool, ()> {
+    /// the packet carried meaningful upstream work (or a cached reply for recursive DNS retries).
+    pub async fn handle_client_packet(self: &Arc<Self>, pkt: &[u8]) -> Result<ClientPktOutcome, ()> {
         let (pkt_type, sid, seq) = parse_data_header(pkt).map_err(|_| ())?;
         if sid != self.id {
             return Err(());
         }
         let now = Instant::now();
+        let full_hash = blake3::hash(pkt);
+        let mut pkt_hash = [0u8; 16];
+        pkt_hash.copy_from_slice(&full_hash.as_bytes()[..16]);
 
         let (plaintext, is_close) = {
             let mut guard = self.inner.lock().await;
@@ -315,6 +358,18 @@ impl Session {
             }
             // Only check replay window read-only before AEAD verification so spoofed packets cannot poison it.
             if !guard.replay.would_accept(seq) {
+                if pkt_type == PKT_DATA {
+                    let cached_opt = guard
+                        .resp_cache
+                        .iter()
+                        .rev()
+                        .find(|(s, h, _)| *s == seq && ct_eq(h, &pkt_hash))
+                        .map(|(_, _, resp)| resp.clone());
+                    if let Some(cached) = cached_opt {
+                        guard.last_seen = now;
+                        return Ok(ClientPktOutcome::CachedReply(cached));
+                    }
+                }
                 return Err(());
             }
             let ct = &pkt[OUTER_DATA_HDR_LEN..];
@@ -330,6 +385,7 @@ impl Session {
                 self.closing.store(true, Ordering::Relaxed);
                 (pt, true)
             } else {
+                guard.ever_received_data = true;
                 (pt, false)
             }
         };
@@ -340,7 +396,11 @@ impl Session {
 
         if is_close {
             self.shutdown().await;
-            return Ok(true);
+            return Ok(ClientPktOutcome::Processed {
+                had_work: true,
+                seq,
+                pkt_hash,
+            });
         }
 
         let frames = decode_subframes(&plaintext.body).map_err(|_| ())?;
@@ -360,7 +420,11 @@ impl Session {
                 .on_ack_ext(plaintext.ack_seq, plaintext.sack_bits, ack_ext, now);
         }
         if non_ack_frames.is_empty() {
-            return Ok(false);
+            return Ok(ClientPktOutcome::Processed {
+                had_work: false,
+                seq,
+                pkt_hash,
+            });
         }
         let frames = non_ack_frames;
 
@@ -387,7 +451,13 @@ impl Session {
             let mut guard = self.inner.lock().await;
             if let Some((gid, sidx)) = fec_tag {
                 let raw_data = encode_subframes(&normal_frames);
-                guard.fec_dec.insert_data(gid, sidx, &raw_data);
+                let rec = guard.fec_dec.insert_data(gid, sidx, &raw_data);
+                if !rec.is_empty() {
+                    self.stats
+                        .fec_recovered
+                        .fetch_add(rec.len() as u64, Ordering::Relaxed);
+                    recovered_batches.extend(rec);
+                }
             }
             for (gid, k, m, pidx, data) in parities {
                 let rec = guard.fec_dec.insert_parity(gid, k, m, pidx, &data);
@@ -420,7 +490,11 @@ impl Session {
             let mut guard = self.inner.lock().await;
             guard.need_ack = true;
         }
-        Ok(saw_work)
+        Ok(ClientPktOutcome::Processed {
+            had_work: saw_work,
+            seq,
+            pkt_hash,
+        })
     }
 
     async fn dispatch_subframe(self: &Arc<Self>, frame: SubFrame) -> bool {
@@ -638,17 +712,21 @@ impl Session {
             return None;
         }
         let max_body = max_total - overhead;
+        let max_pt_wire = max_total - OUTER_DATA_HDR_LEN - reidns_proto::crypto::AEAD_TAG_LEN;
         let now = Instant::now();
         guard.send_arq.gc_exhausted();
 
         let (ack_seq, sack_bits) = guard.recv_arq.ack_state();
         let rwnd = guard.max_rwnd;
 
-        // Priority 1: retransmit an unacked/SACK-missed packet (with fresh outer seq/nonce).
-        if let Some(rt) = guard.send_arq.pop_retransmit(now) {
-            // Attach a fresh AckExt ONLY on the wire copy (never stored inside rt.body / in_flight!).
+        // Priority 1: retransmit an unacked/SACK-missed packet (auto-split if carrier/EDNS shrank!).
+        if let Some(rt) = guard.send_arq.pop_retransmit_fitting(now, max_body) {
             let mut rt_wire_body = rt.body.clone();
-            if guard.ext_window && guard.recv_arq.has_ext_gaps() && rt_wire_body.len() + 25 <= max_body {
+            let mut used_ext = false;
+            if guard.ext_window
+                && guard.recv_arq.should_emit_ext_ack()
+                && rt_wire_body.len() + 25 <= max_body
+            {
                 let mut tmp = Vec::with_capacity(25 + rt_wire_body.len());
                 SubFrame::AckExt {
                     words: guard.recv_arq.ack_ext(),
@@ -656,15 +734,29 @@ impl Session {
                 .encode_into(&mut tmp);
                 tmp.extend_from_slice(&rt_wire_body);
                 rt_wire_body = tmp;
+                used_ext = true;
             }
-            let pt_raw = DataPlaintext {
+            let mut pt_wire = DataPlaintext {
                 ack_seq,
                 sack_bits,
                 rwnd,
                 body: rt_wire_body,
-            };
-            let pt_wire = pt_raw.encode(guard.allow_compress);
-            if pt_wire.len() <= max_total - OUTER_DATA_HDR_LEN - reidns_proto::crypto::AEAD_TAG_LEN {
+            }
+            .encode(guard.allow_compress);
+            if pt_wire.len() > max_pt_wire && used_ext {
+                used_ext = false;
+                pt_wire = DataPlaintext {
+                    ack_seq,
+                    sack_bits,
+                    rwnd,
+                    body: rt.body.clone(),
+                }
+                .encode(guard.allow_compress);
+            }
+            if pt_wire.len() <= max_pt_wire {
+                if used_ext {
+                    guard.recv_arq.mark_ext_ack_emitted();
+                }
                 let seq = guard.send_arq.alloc_seq();
                 let hdr = encode_data_header(PKT_DATA, self.id, seq);
                 let ct = aead_seal(&guard.keys.s2c, false, seq, &hdr, &pt_wire).ok()?;
@@ -690,7 +782,10 @@ impl Session {
         let mut used = 0usize;
 
         // Priority 2: ephemeral extended 256-bit SACK (never stored in in_flight or FEC so it cannot go stale!).
-        let ack_ext_wire = if guard.ext_window && guard.recv_arq.has_ext_gaps() && used + 25 <= max_body {
+        let mut ack_ext_wire = if guard.ext_window
+            && guard.recv_arq.should_emit_ext_ack()
+            && used + 25 <= max_body
+        {
             used += 25;
             Some(SubFrame::AckExt {
                 words: guard.recv_arq.ack_ext(),
@@ -745,14 +840,36 @@ impl Session {
                         let quantum = if spins > 0 { budget.min(512) } else { budget };
                         let mut take = st.tx_buf.len().min(quantum);
                         // LZ4-aware super-packing: binary-search up to 5x budget (max 4096B) whenever LZ4 shrinks
-                        // the chunk back inside `max_body` (massive speedup for HTML/JSON/CSS/TLS headers,
-                        // 100% wire-compatible with v0.1+ clients whose decode cap is 16 KiB).
+                        // the ACTUAL wire frame back inside `max_body` (zero risk of overflowing max_udp_msg!).
                         if allow_compress && st.tx_buf.len() > budget && frames.is_empty() {
                             let try_cap = st.tx_buf.len().min((budget * 5).min(4096));
                             let probe: Vec<u8> = st.tx_buf.iter().take(try_cap).copied().collect();
-                            let max_raw_body = max_body.saturating_sub(24);
+                            let max_raw_body = max_body.saturating_sub(used + 24);
                             if max_raw_body > budget {
-                                take = lz4_max_pack_len(&probe, take, max_raw_body);
+                                let cand = lz4_max_pack_len(&probe, take, max_raw_body);
+                                if cand > take {
+                                    // Verify exact encoded frame + optional AckExt compresses within max_body.
+                                    let mut test_wire = Vec::with_capacity(36 + cand);
+                                    if let Some(ref ext_f) = ack_ext_wire {
+                                        ext_f.encode_into(&mut test_wire);
+                                    }
+                                    SubFrame::StreamData {
+                                        stream_id,
+                                        offset: st.tx_offset,
+                                        data: probe[..cand].to_vec(),
+                                    }
+                                    .encode_into(&mut test_wire);
+                                    let test_pt = DataPlaintext {
+                                        ack_seq,
+                                        sack_bits,
+                                        rwnd,
+                                        body: test_wire,
+                                    }
+                                    .encode(true);
+                                    if test_pt.len() <= max_pt_wire {
+                                        take = cand;
+                                    }
+                                }
                             }
                         }
                         let data: Vec<u8> = st.tx_buf.drain(..take).collect();
@@ -828,23 +945,36 @@ impl Session {
         }
         guard.need_ack = false;
 
-        let body = if let Some(ext_f) = ack_ext_wire {
+        let body = if let Some(ref ext_f) = ack_ext_wire {
             let mut wire = Vec::with_capacity(25 + reliable_body.len());
             ext_f.encode_into(&mut wire);
             wire.extend_from_slice(&reliable_body);
             wire
         } else {
-            reliable_body
+            reliable_body.clone()
         };
 
         let hdr = encode_data_header(PKT_DATA, self.id, seq);
-        let pt = DataPlaintext {
+        let mut pt_wire = DataPlaintext {
             ack_seq,
             sack_bits,
             rwnd,
             body,
-        };
-        let pt_wire = pt.encode(guard.allow_compress);
+        }
+        .encode(guard.allow_compress);
+        if pt_wire.len() > max_pt_wire && ack_ext_wire.is_some() {
+            ack_ext_wire = None;
+            pt_wire = DataPlaintext {
+                ack_seq,
+                sack_bits,
+                rwnd,
+                body: reliable_body,
+            }
+            .encode(guard.allow_compress);
+        }
+        if ack_ext_wire.is_some() {
+            guard.recv_arq.mark_ext_ack_emitted();
+        }
         let ct = aead_seal(&guard.keys.s2c, false, seq, &hdr, &pt_wire).ok()?;
         let mut out = Vec::with_capacity(hdr.len() + ct.len());
         out.extend_from_slice(&hdr);
@@ -880,23 +1010,46 @@ fn is_disallowed_target_ip(ip: IpAddr) -> bool {
     }
 }
 
-async fn resolve_target(
+async fn resolve_targets(
     addr: &TargetAddr,
     port: u16,
     allow_private: bool,
-) -> Option<SocketAddr> {
-    let resolved = match addr {
-        TargetAddr::Ipv4(ip) => SocketAddr::new(IpAddr::V4(*ip), port),
-        TargetAddr::Ipv6(ip) => SocketAddr::new(IpAddr::V6(*ip), port),
-        TargetAddr::Domain(host) => {
-            let mut it = tokio::net::lookup_host((host.as_str(), port)).await.ok()?;
-            it.find(|sa| allow_private || !is_disallowed_target_ip(sa.ip()))?
-        }
+) -> Vec<SocketAddr> {
+    let mut addrs: Vec<SocketAddr> = match addr {
+        TargetAddr::Ipv4(ip) => vec![SocketAddr::new(IpAddr::V4(*ip), port)],
+        TargetAddr::Ipv6(ip) => vec![SocketAddr::new(IpAddr::V6(*ip), port)],
+        TargetAddr::Domain(host) => match tokio::net::lookup_host((host.as_str(), port)).await {
+            Ok(it) => it.collect(),
+            Err(_) => return Vec::new(),
+        },
     };
-    if !allow_private && is_disallowed_target_ip(resolved.ip()) {
+    if !allow_private {
+        addrs.retain(|sa| !is_disallowed_target_ip(sa.ip()));
+    }
+    // Prefer IPv4 first on dual-stack lookups so IPv4-only VPSes don't fail immediately on AAAA.
+    addrs.sort_by_key(|sa| sa.is_ipv6());
+    addrs.dedup();
+    addrs.truncate(8);
+    addrs
+}
+
+async fn connect_any_target(addrs: &[SocketAddr], total_timeout: Duration) -> Option<TcpStream> {
+    if addrs.is_empty() {
         return None;
     }
-    Some(resolved)
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let per_try = (total_timeout / (addrs.len().min(3) as u32)).max(Duration::from_millis(1200));
+    for &target in addrs {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let budget = per_try.min(deadline - now);
+        if let Ok(Ok(stream)) = tokio::time::timeout(budget, TcpStream::connect(target)).await {
+            return Some(stream);
+        }
+    }
+    None
 }
 
 async fn run_upstream_stream(
@@ -906,13 +1059,13 @@ async fn run_upstream_stream(
     port: u16,
     in_notify: Arc<Notify>,
 ) {
-    let Some(target) = resolve_target(&addr, port, sess.cfg.allow_private_targets).await else {
+    let targets = resolve_targets(&addr, port, sess.cfg.allow_private_targets).await;
+    if targets.is_empty() {
         sess.queue_rst(stream_id).await;
         return;
-    };
+    }
     let connect_timeout = Duration::from_millis(sess.cfg.connect_timeout_ms);
-    let Ok(Ok(stream)) = tokio::time::timeout(connect_timeout, TcpStream::connect(target)).await
-    else {
+    let Some(stream) = connect_any_target(&targets, connect_timeout).await else {
         sess.queue_rst(stream_id).await;
         return;
     };
@@ -985,5 +1138,11 @@ async fn run_upstream_stream(
             }
         }
     }
-    writer.abort();
+    let mut writer = writer;
+    if tokio::time::timeout(Duration::from_millis(150), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+    }
 }

@@ -46,7 +46,7 @@ impl Default for ServerConfig {
             max_sessions: 2048,
             max_streams_per_session: 256,
             session_idle_secs: 120,
-            poll_hold_ms: 600,
+            poll_hold_ms: 250,
             connect_timeout_ms: 8000,
             allow_private_targets: false,
             enable_compression: true,

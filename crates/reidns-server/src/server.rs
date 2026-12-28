@@ -1,8 +1,8 @@
 use crate::config::ServerConfig;
-use crate::session::{ServerStats, Session};
+use crate::session::{ClientPktOutcome, ServerStats, Session};
 use ed25519_dalek::SigningKey;
 use reidns_proto::codec::LabelEncoding;
-use reidns_proto::frame::{unpack_meta, Hello, PKT_CLOSE, PKT_DATA, PKT_HELLO, PKT_PROBE};
+use reidns_proto::frame::{pack_meta, unpack_meta, Hello, PKT_CLOSE, PKT_DATA, PKT_HELLO, PKT_PROBE};
 use reidns_proto::wire::{
     build_benign_response, build_data_response, build_data_response_indexed, build_error_response,
     parse_query, strip_zone, Carrier, RCODE_FORMERR, RCODE_REFUSED,
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, Semaphore};
 
 pub struct ServerState {
     pub cfg: Arc<ServerConfig>,
@@ -162,7 +162,33 @@ impl ServerState {
                 }
                 let sess_count = self.sessions.read().await.len();
                 if sess_count >= self.cfg.max_sessions {
-                    return Some(build_error_response(&query, RCODE_REFUSED));
+                    // Evict stale probe-only (never sent DATA) sessions before refusing real users.
+                    let snapshot: Vec<(u32, Arc<Session>)> = self
+                        .sessions
+                        .read()
+                        .await
+                        .iter()
+                        .map(|(&id, s)| (id, Arc::clone(s)))
+                        .collect();
+                    let mut evicted = Vec::new();
+                    for (id, s) in snapshot {
+                        if s.is_probe_stale().await {
+                            s.shutdown().await;
+                            evicted.push(id);
+                            if evicted.len() >= 32 {
+                                break;
+                            }
+                        }
+                    }
+                    if !evicted.is_empty() {
+                        let mut w = self.sessions.write().await;
+                        for id in evicted {
+                            w.remove(&id);
+                        }
+                    }
+                    if self.sessions.read().await.len() >= self.cfg.max_sessions {
+                        return Some(build_error_response(&query, RCODE_REFUSED));
+                    }
                 }
                 let Some(sess) = Session::new(
                     &hello,
@@ -188,29 +214,64 @@ impl ServerState {
                 let Some(sess) = self.sessions.read().await.get(&sid).cloned() else {
                     return Some(build_error_response(&query, RCODE_REFUSED));
                 };
-                let Ok(had_work) = sess.handle_client_packet(&payload).await else {
-                    self.stats.dropped_bad.fetch_add(1, Ordering::Relaxed);
-                    return None;
+                let indexed = sess.uses_ext_window();
+                let eff_max_carrier =
+                    carrier.max_response_payload_indexed(max_dns_msg, qname_wire_len, enc, indexed);
+                if eff_max_carrier == 0 {
+                    return Some(build_error_response(&query, RCODE_FORMERR));
+                }
+                let outcome = match sess.handle_client_packet(&payload).await {
+                    Ok(o) => o,
+                    Err(()) => {
+                        self.stats.dropped_bad.fetch_add(1, Ordering::Relaxed);
+                        return None;
+                    }
                 };
                 if pkt_type == PKT_CLOSE {
                     self.sessions.write().await.remove(&sid);
-                    return None;
+                    // Reply with tiny NOERROR so recursive resolvers never retry CLOSE or mark NS lame.
+                    return build_data_response(
+                        &query,
+                        carrier,
+                        &[pack_meta(PKT_CLOSE)],
+                        enc,
+                        self.cfg.max_udp_payload,
+                    )
+                    .ok();
                 }
-                let hold = if had_work {
-                    Duration::ZERO
-                } else {
-                    Duration::from_millis(self.cfg.poll_hold_ms)
-                };
-                let resp_payload = sess.build_response_packet(max_carrier, hold).await?;
-                build_data_response_indexed(
-                    &query,
-                    carrier,
-                    &resp_payload,
-                    enc,
-                    self.cfg.max_udp_payload,
-                    sess.uses_ext_window(),
-                )
-                .ok()
+                match outcome {
+                    ClientPktOutcome::CachedReply(resp_payload) => build_data_response_indexed(
+                        &query,
+                        carrier,
+                        &resp_payload,
+                        enc,
+                        self.cfg.max_udp_payload,
+                        indexed,
+                    )
+                    .ok(),
+                    ClientPktOutcome::Processed {
+                        had_work,
+                        seq,
+                        pkt_hash,
+                    } => {
+                        let hold = if had_work {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_millis(self.cfg.poll_hold_ms)
+                        };
+                        let resp_payload = sess.build_response_packet(eff_max_carrier, hold).await?;
+                        sess.cache_response(seq, pkt_hash, resp_payload.clone()).await;
+                        build_data_response_indexed(
+                            &query,
+                            carrier,
+                            &resp_payload,
+                            enc,
+                            self.cfg.max_udp_payload,
+                            indexed,
+                        )
+                        .ok()
+                    }
+                }
             }
             _ => Some(build_error_response(&query, RCODE_FORMERR)),
         }
@@ -261,6 +322,7 @@ async fn handle_tcp_dns_conn(state: Arc<ServerState>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let (mut rd, wr) = stream.into_split();
     let wr = Arc::new(tokio::sync::Mutex::new(wr));
+    let conn_sem = Arc::new(Semaphore::new(64));
     loop {
         let mut len_buf = [0u8; 2];
         match tokio::time::timeout(Duration::from_secs(30), rd.read_exact(&mut len_buf)).await {
@@ -275,10 +337,14 @@ async fn handle_tcp_dns_conn(state: Arc<ServerState>, stream: TcpStream) {
         if rd.read_exact(&mut qbuf).await.is_err() {
             break;
         }
+        let Ok(permit) = Arc::clone(&conn_sem).acquire_owned().await else {
+            break;
+        };
         // RFC 7766 out-of-order pipelining: spawn per query so parked empty polls never block data!
         let st = Arc::clone(&state);
         let wr_c = Arc::clone(&wr);
         tokio::spawn(async move {
+            let _permit = permit;
             if let Some(reply) = st.handle_dns_packet(&qbuf, Some(8192)).await {
                 if reply.len() <= u16::MAX as usize {
                     let rlen = (reply.len() as u16).to_be_bytes();
