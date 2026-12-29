@@ -268,6 +268,11 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeGet
             .and_then(|g| g.as_ref().map(|e| e.tunnel.client.snapshot()))
             .unwrap_or(TelemetrySnapshot {
                 state: EngineState::Idle,
+                connect_progress: 0,
+                connect_stage: "idle".into(),
+                transfer_verified: false,
+                traffic_profile: "turbo".into(),
+                server_ping_ms: 0,
                 connected_since_ms: 0,
                 active_resolver: String::new(),
                 active_carrier: String::new(),
@@ -399,6 +404,19 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeGet
 }
 
 #[no_mangle]
+pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeGetProbeLiveResultsJson(
+    mut env: JNIEnv,
+    _cls: JClass,
+) -> jstring {
+    let out = catch_unwind(AssertUnwindSafe(|| {
+        let list = state().probe_progress.live_results_snapshot();
+        serde_json::to_string(&list).unwrap_or_else(|_| "[]".into())
+    }))
+    .unwrap_or_else(|_| "[]".into());
+    to_jstring(&mut env, &out)
+}
+
+#[no_mangle]
 pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeCancelProbe(
     _env: JNIEnv,
     _cls: JClass,
@@ -510,6 +528,7 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeRun
             .and_then(|g| g.as_ref().map(|e| (e.tunnel.client.clone(), e.remote_dns)));
         let Some((client, remote_dns)) = pair else {
             return serde_json::json!({
+                "tunnel_ping_ms": 0,
                 "dns_ok": false,
                 "dns_error": "tunnel not running",
                 "http_ok": false,

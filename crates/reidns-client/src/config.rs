@@ -23,6 +23,33 @@ pub const DEFAULT_RESOLVERS: &[&str] = &[
     "194.242.2.2",
 ];
 
+/// Traffic shaping profile controlling concurrency, burst aggressiveness, and idle keepalives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrafficProfile {
+    Turbo,
+    Balanced,
+    Low,
+}
+
+impl TrafficProfile {
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "balanced" | "normal" => Self::Balanced,
+            "low" | "saver" | "lite" => Self::Low,
+            _ => Self::Turbo,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Turbo => "turbo",
+            Self::Balanced => "balanced",
+            Self::Low => "low",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientConfig {
@@ -52,6 +79,10 @@ pub struct ClientConfig {
     pub encoding: String,
     /// Tunnel shaping mode (`""` uses URI mode, or `"speed"` / `"stealth"`).
     pub mode: String,
+    /// Traffic profile (`"turbo"` full speed, `"balanced"`, or `"low"` data/burst saver).
+    pub traffic_profile: String,
+    /// Target throughput reduction percentage (`10..=90`, default `35`) when `traffic_profile == "low"`.
+    pub low_reduction_pct: u8,
     /// Concurrent pipelined DNS queries kept in flight while traffic is active.
     pub pipeline: usize,
     /// Idle poll interval in milliseconds when no tunnel streams are active.
@@ -97,12 +128,14 @@ impl Default for ClientConfig {
             carrier: String::new(),
             encoding: String::new(),
             mode: String::new(),
-            pipeline: 192,
+            traffic_profile: "turbo".into(),
+            low_reduction_pct: 35,
+            pipeline: 256,
             idle_poll_ms: 450,
             enable_fec: true,
             enable_compression: true,
             tcp_dns: false,
-            edns_udp_size: 1232,
+            edns_udp_size: 1400,
             auto_reconnect: true,
             socks_bind: "127.0.0.1:10808".into(),
             http_bind: "127.0.0.1:10809".into(),
@@ -130,6 +163,8 @@ pub struct ResolvedProfile {
     pub carrier: Option<Carrier>,
     pub encoding: LabelEncoding,
     pub stealth: bool,
+    pub traffic_profile: TrafficProfile,
+    pub low_reduction_pct: u8,
     pub pipeline: usize,
     pub idle_poll_ms: u64,
     pub enable_fec: bool,
@@ -258,6 +293,22 @@ impl ClientConfig {
             self.remote_dns.trim()
         })?;
 
+        let traffic_profile = TrafficProfile::parse(&self.traffic_profile);
+        let low_reduction_pct = self.low_reduction_pct.clamp(10, 90);
+        let base_pipe = self.pipeline.clamp(1, 256);
+        let eff_pipe = match traffic_profile {
+            TrafficProfile::Turbo => base_pipe,
+            TrafficProfile::Balanced => base_pipe.min(96),
+            TrafficProfile::Low => {
+                let keep = (100u32.saturating_sub(low_reduction_pct as u32)).max(10);
+                (((base_pipe as u32) * keep) / 100).clamp(8, 64) as usize
+            }
+        };
+        let eff_idle_poll = match traffic_profile {
+            TrafficProfile::Low => self.idle_poll_ms.max(900).clamp(100, 5000),
+            _ => self.idle_poll_ms.clamp(100, 5000),
+        };
+
         Ok(ResolvedProfile {
             uri,
             pubkey_tag,
@@ -272,8 +323,10 @@ impl ClientConfig {
             carrier,
             encoding,
             stealth,
-            pipeline: self.pipeline.clamp(1, 192),
-            idle_poll_ms: self.idle_poll_ms.clamp(100, 5000),
+            traffic_profile,
+            low_reduction_pct,
+            pipeline: eff_pipe,
+            idle_poll_ms: eff_idle_poll,
             enable_fec: self.enable_fec,
             enable_compression: self.enable_compression,
             tcp_dns: self.tcp_dns,

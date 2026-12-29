@@ -547,29 +547,37 @@ pub fn decode_subframes(mut b: &[u8]) -> Result<Vec<SubFrame>> {
 }
 
 /// Returns the wire length of `input` when compressed with `lz4_flex::compress_prepend_size`.
+#[inline]
 pub fn lz4_compressed_len(input: &[u8]) -> usize {
-    lz4_flex::compress_prepend_size(input).len()
+    let bound = lz4_flex::block::get_maximum_output_size(input.len());
+    let mut scratch = vec![0u8; bound];
+    lz4_flex::block::compress_into(input, &mut scratch)
+        .map(|n| n + 4)
+        .unwrap_or(usize::MAX)
 }
 
 /// Binary-searches the largest prefix length of `probe` (between `min_take` and `probe.len()`)
-/// whose LZ4 size-prepended output fits inside `max_compressed_len`.
+/// whose LZ4 size-prepended output fits inside `max_compressed_len`, reusing a single scratch
+/// buffer (zero per-iteration heap allocations!).
 pub fn lz4_max_pack_len(probe: &[u8], min_take: usize, max_compressed_len: usize) -> usize {
-    if probe.len() <= min_take {
-        return probe.len();
+    if probe.len() <= min_take || max_compressed_len <= 4 {
+        return probe.len().min(min_take);
     }
-    if lz4_compressed_len(probe) <= max_compressed_len {
+    let max_block = max_compressed_len - 4;
+    let mut scratch = vec![0u8; lz4_flex::block::get_maximum_output_size(probe.len())];
+    if lz4_flex::block::compress_into(probe, &mut scratch).is_ok_and(|n| n <= max_block) {
         return probe.len();
     }
     let mut lo = min_take;
     let mut hi = probe.len();
     let mut best = min_take;
-    // Fast bounded binary search (<= 6 iterations) finds the tightest packing for web/JSON/TLS headers.
-    for _ in 0..6 {
-        if lo + 16 >= hi {
+    for _ in 0..7 {
+        if lo + 12 >= hi {
             break;
         }
         let mid = (lo + hi) / 2;
-        if lz4_compressed_len(&probe[..mid]) <= max_compressed_len {
+        if lz4_flex::block::compress_into(&probe[..mid], &mut scratch).is_ok_and(|n| n <= max_block)
+        {
             best = mid;
             lo = mid;
         } else {
@@ -577,6 +585,87 @@ pub fn lz4_max_pack_len(probe: &[u8], min_take: usize, max_compressed_len: usize
         }
     }
     best
+}
+
+/// Single-pass LZ4 super-packer for a `StreamData` frame (with optional prepended `AckExt`):
+/// finds the largest slice `best_len` of `probe` (`min_take..=probe.len()`) whose FULL wire-encoded
+/// `DataPlaintext` fits in `max_pt_wire` AND returns `(best_len, precompressed_pt_wire)` directly so
+/// the caller NEVER runs LZ4 a second time!
+pub fn lz4_pack_stream_plaintext(
+    ack_seq: u32,
+    sack_bits: u64,
+    rwnd: u16,
+    ack_ext: Option<&SubFrame>,
+    stream_id: u16,
+    offset: u32,
+    probe: &[u8],
+    min_take: usize,
+    max_pt_wire: usize,
+) -> Option<(usize, Vec<u8>)> {
+    if probe.len() <= min_take || max_pt_wire <= INNER_HDR_LEN + 4 {
+        return None;
+    }
+    let max_comp_body = max_pt_wire - INNER_HDR_LEN;
+    let max_block = max_comp_body - 4;
+
+    // Fast compressibility check on first 256..512 bytes (skips random/encrypted data in ~1us).
+    let sample_len = probe.len().min(384);
+    let mut scratch = vec![0u8; lz4_flex::block::get_maximum_output_size(probe.len() + 40)];
+    let sample_n = lz4_flex::block::compress_into(&probe[..sample_len], &mut scratch).ok()?;
+    if sample_n + 20 >= sample_len {
+        return None;
+    }
+
+    let mut wire_buf = Vec::with_capacity(40 + probe.len());
+    let try_pack = |take_len: usize, wire_buf: &mut Vec<u8>, scratch: &mut [u8]| -> Option<usize> {
+        wire_buf.clear();
+        if let Some(ext) = ack_ext {
+            ext.encode_into(wire_buf);
+        }
+        wire_buf.push(SUB_STREAM_DATA);
+        wire_buf.extend_from_slice(&stream_id.to_be_bytes());
+        wire_buf.extend_from_slice(&offset.to_be_bytes());
+        wire_buf.extend_from_slice(&(take_len as u16).to_be_bytes());
+        wire_buf.extend_from_slice(&probe[..take_len]);
+        let clen = lz4_flex::block::compress_into(wire_buf, scratch).ok()?;
+        (clen <= max_block && clen + 4 < wire_buf.len()).then_some(clen)
+    };
+
+    let (best_len, best_clen) = if let Some(clen) = try_pack(probe.len(), &mut wire_buf, &mut scratch) {
+        (probe.len(), clen)
+    } else {
+        let mut lo = min_take;
+        let mut hi = probe.len();
+        let mut best: Option<(usize, usize)> = None;
+        for _ in 0..7 {
+            if lo + 12 >= hi {
+                break;
+            }
+            let mid = (lo + hi) / 2;
+            if let Some(clen) = try_pack(mid, &mut wire_buf, &mut scratch) {
+                best = Some((mid, clen));
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let (bl, _) = best?;
+        if bl <= min_take {
+            return None;
+        }
+        let clen = try_pack(bl, &mut wire_buf, &mut scratch)?;
+        (bl, clen)
+    };
+
+    let mut pt = Vec::with_capacity(INNER_HDR_LEN + 4 + best_clen);
+    pt.push(INNER_FLAG_LZ4);
+    pt.extend_from_slice(&ack_seq.to_be_bytes());
+    pt.extend_from_slice(&sack_bits.to_be_bytes());
+    pt.extend_from_slice(&rwnd.to_be_bytes());
+    pt.extend_from_slice(&(wire_buf.len() as u32).to_le_bytes());
+    pt.extend_from_slice(&scratch[..best_clen]);
+    debug_assert!(pt.len() <= max_pt_wire);
+    Some((best_len, pt))
 }
 
 #[derive(Debug, Clone)]
@@ -592,24 +681,21 @@ pub struct DataPlaintext {
 impl DataPlaintext {
     pub fn encode(&self, allow_compress: bool) -> Vec<u8> {
         let mut flags = 0u8;
-        let payload = if allow_compress && self.body.len() >= 64 {
-            let compressed = lz4_flex::compress_prepend_size(&self.body);
-            if compressed.len() < self.body.len() {
-                flags |= INNER_FLAG_LZ4;
-                compressed
-            } else {
-                self.body.clone()
-            }
-        } else {
-            self.body.clone()
-        };
-
-        let mut out = Vec::with_capacity(INNER_HDR_LEN + payload.len());
-        out.push(flags);
+        let mut out = Vec::with_capacity(INNER_HDR_LEN + self.body.len());
+        out.push(0);
         out.extend_from_slice(&self.ack_seq.to_be_bytes());
         out.extend_from_slice(&self.sack_bits.to_be_bytes());
         out.extend_from_slice(&self.rwnd.to_be_bytes());
-        out.extend_from_slice(&payload);
+        if allow_compress && self.body.len() >= 64 {
+            let compressed = lz4_flex::compress_prepend_size(&self.body);
+            if compressed.len() < self.body.len() {
+                flags |= INNER_FLAG_LZ4;
+                out[0] = flags;
+                out.extend_from_slice(&compressed);
+                return out;
+            }
+        }
+        out.extend_from_slice(&self.body);
         out
     }
 
@@ -626,9 +712,9 @@ impl DataPlaintext {
             if raw.len() < 4 {
                 return Err(Error::Decompress);
             }
-            // Bound decompressed size to prevent zip-bomb amplification.
+            // Bound decompressed size to prevent zip-bomb amplification (24 KiB supports 16-20 KiB super-packing).
             let declared = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-            if declared > 16 * 1024 {
+            if declared > 24 * 1024 {
                 return Err(Error::Decompress);
             }
             lz4_flex::decompress_size_prepended(raw).map_err(|_| Error::Decompress)?

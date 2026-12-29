@@ -343,8 +343,9 @@ pub fn extract_query_qname(pkt: &[u8]) -> Option<String> {
     parse_name(pkt, 12).ok().map(|(n, _)| n)
 }
 
-/// Encodes a client DNS query carrying `payload` encoded under `base_domain`.
-pub fn build_query(
+/// Encodes a client DNS query carrying `payload` under `base_domain`, returning `(wire_pkt, lower_qname)`
+/// so callers avoid re-parsing the question name on the hot transmit path.
+pub fn build_query_with_qname(
     id: u16,
     base_domain: &str,
     payload: &[u8],
@@ -352,12 +353,13 @@ pub fn build_query(
     enc: LabelEncoding,
     edns_udp_size: u16,
     stealth: bool,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, String)> {
     let labels = encode_labels(payload, enc, stealth);
+    let base = base_domain.trim_matches('.').to_ascii_lowercase();
     let fqdn = if labels.is_empty() {
-        base_domain.trim_matches('.').to_string()
+        base
     } else {
-        format!("{labels}.{}", base_domain.trim_matches('.'))
+        format!("{labels}.{base}")
     };
     if fqdn.len() > MAX_QNAME_LEN {
         return Err(Error::BufferTooSmall);
@@ -382,7 +384,21 @@ pub fn build_query(
         pkt.extend_from_slice(&0u32.to_be_bytes()); // extended RCODE + version + flags
         pkt.extend_from_slice(&0u16.to_be_bytes()); // RDLEN
     }
-    Ok(pkt)
+    Ok((pkt, fqdn))
+}
+
+/// Encodes a client DNS query carrying `payload` encoded under `base_domain`.
+pub fn build_query(
+    id: u16,
+    base_domain: &str,
+    payload: &[u8],
+    carrier: Carrier,
+    enc: LabelEncoding,
+    edns_udp_size: u16,
+    stealth: bool,
+) -> Result<Vec<u8>> {
+    build_query_with_qname(id, base_domain, payload, carrier, enc, edns_udp_size, stealth)
+        .map(|(pkt, _)| pkt)
 }
 
 fn push_header(pkt: &mut Vec<u8>, query: &DnsQuery, rcode: u8, ancount: u16, arcount: u16) {

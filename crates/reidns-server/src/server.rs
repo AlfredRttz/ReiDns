@@ -1,27 +1,43 @@
 use crate::config::ServerConfig;
-use crate::session::{ClientPktOutcome, ServerStats, Session};
+use crate::session::{ClientPktOutcome, ResponsePlan, ServerStats, Session};
 use ed25519_dalek::SigningKey;
 use reidns_proto::codec::LabelEncoding;
 use reidns_proto::frame::{pack_meta, unpack_meta, Hello, PKT_CLOSE, PKT_DATA, PKT_HELLO, PKT_PROBE};
 use reidns_proto::wire::{
     build_benign_response, build_data_response, build_data_response_indexed, build_error_response,
-    parse_query, strip_zone, Carrier, RCODE_FORMERR, RCODE_REFUSED,
+    parse_query, strip_zone, Carrier, DnsQuery, RCODE_FORMERR, RCODE_REFUSED,
 };
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::{SocketAddr, UdpSocket as StdUdpSocket};
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::{RwLock, Semaphore};
+use tokio::sync::{oneshot, Semaphore};
 
 pub struct ServerState {
     pub cfg: Arc<ServerConfig>,
     pub identity: SigningKey,
     pub sessions: RwLock<HashMap<u32, Arc<Session>>>,
     pub stats: Arc<ServerStats>,
+}
+
+enum DnsPacketAction {
+    Reply(Vec<u8>),
+    Park {
+        sess: Arc<Session>,
+        query: DnsQuery,
+        carrier: Carrier,
+        enc: LabelEncoding,
+        indexed: bool,
+        eff_max_carrier: usize,
+        cache_key: (u32, [u8; 16]),
+        rx: oneshot::Receiver<()>,
+        wait: Duration,
+    },
+    Drop,
 }
 
 impl ServerState {
@@ -55,28 +71,28 @@ impl ServerState {
         alt.decode(sub).ok().map(|b| (b, alt))
     }
 
-    pub async fn handle_dns_packet(
+    fn handle_dns_packet_sync(
         self: &Arc<Self>,
         raw: &[u8],
         max_reply_override: Option<usize>,
-    ) -> Option<Vec<u8>> {
+    ) -> DnsPacketAction {
         self.stats.queries.fetch_add(1, Ordering::Relaxed);
         let query = match parse_query(raw) {
             Ok(q) => q,
             Err(_) => {
                 self.stats.dropped_bad.fetch_add(1, Ordering::Relaxed);
-                return None;
+                return DnsPacketAction::Drop;
             }
         };
 
         let Some((sub, zone)) = self.match_zone(&query.qname) else {
-            return Some(build_error_response(&query, RCODE_REFUSED));
+            return DnsPacketAction::Reply(build_error_response(&query, RCODE_REFUSED));
         };
 
         // Apex and ns1.<zone> return realistic benign DNS answers.
         if sub.is_empty() || sub.eq_ignore_ascii_case("ns1") {
             self.stats.benign_replies.fetch_add(1, Ordering::Relaxed);
-            return Some(build_benign_response(
+            return DnsPacketAction::Reply(build_benign_response(
                 &query,
                 zone,
                 self.cfg.public_ipv4,
@@ -86,10 +102,10 @@ impl ServerState {
 
         let Some((payload, enc)) = self.decode_upstream(sub) else {
             self.stats.dropped_bad.fetch_add(1, Ordering::Relaxed);
-            return Some(build_error_response(&query, RCODE_FORMERR));
+            return DnsPacketAction::Reply(build_error_response(&query, RCODE_FORMERR));
         };
         if payload.is_empty() {
-            return Some(build_error_response(&query, RCODE_FORMERR));
+            return DnsPacketAction::Reply(build_error_response(&query, RCODE_FORMERR));
         }
 
         let carrier = Carrier::from_qtype(query.qtype).unwrap_or(Carrier::Txt);
@@ -97,7 +113,7 @@ impl ServerState {
             Ok(t) => t,
             Err(_) => {
                 self.stats.dropped_bad.fetch_add(1, Ordering::Relaxed);
-                return Some(build_error_response(&query, RCODE_FORMERR));
+                return DnsPacketAction::Reply(build_error_response(&query, RCODE_FORMERR));
             }
         };
 
@@ -115,13 +131,12 @@ impl ServerState {
         };
         let max_carrier = carrier.max_response_payload(max_dns_msg, qname_wire_len, enc);
         if max_carrier == 0 {
-            return Some(build_error_response(&query, RCODE_FORMERR));
+            return DnsPacketAction::Reply(build_error_response(&query, RCODE_FORMERR));
         }
 
         self.stats.tunnel_pkts.fetch_add(1, Ordering::Relaxed);
         match pkt_type {
             PKT_PROBE => {
-                // Non-amplifying tiny capability reply: no unauthenticated reflection possible.
                 let mut reply = Vec::with_capacity(8);
                 reply.push(payload[0]);
                 reply.extend_from_slice(&(self.cfg.max_udp_payload).to_be_bytes());
@@ -135,45 +150,58 @@ impl ServerState {
                 reply.push(flags);
                 let tag = blake3::hash(self.identity.verifying_key().as_bytes());
                 reply.extend_from_slice(&tag.as_bytes()[..4]);
-                build_data_response(&query, carrier, &reply, enc, self.cfg.max_udp_payload).ok()
+                match build_data_response(&query, carrier, &reply, enc, self.cfg.max_udp_payload) {
+                    Ok(r) => DnsPacketAction::Reply(r),
+                    Err(_) => DnsPacketAction::Drop,
+                }
             }
             PKT_HELLO => {
                 let hello = match Hello::decode(&payload) {
                     Ok(h) => h,
                     Err(_) => {
                         self.stats.dropped_bad.fetch_add(1, Ordering::Relaxed);
-                        return Some(build_error_response(&query, RCODE_FORMERR));
+                        return DnsPacketAction::Reply(build_error_response(&query, RCODE_FORMERR));
                     }
                 };
-                // Idempotent retry if HELLO_ACK was dropped; refuse collisions so live sessions cannot be hijacked.
-                if let Some(existing) = self.sessions.read().await.get(&hello.session_id).cloned() {
-                    if let Some(ack) = existing.match_hello_retry(&payload).await {
+                if let Some(existing) = self
+                    .sessions
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&hello.session_id)
+                    .cloned()
+                {
+                    if let Some(ack) = existing.match_hello_retry(&payload) {
                         let wire = ack.encode();
-                        return build_data_response(
+                        return match build_data_response(
                             &query,
                             carrier,
                             &wire,
                             enc,
                             self.cfg.max_udp_payload,
-                        )
-                        .ok();
+                        ) {
+                            Ok(r) => DnsPacketAction::Reply(r),
+                            Err(_) => DnsPacketAction::Drop,
+                        };
                     }
-                    return Some(build_error_response(&query, RCODE_REFUSED));
+                    return DnsPacketAction::Reply(build_error_response(&query, RCODE_REFUSED));
                 }
-                let sess_count = self.sessions.read().await.len();
+                let sess_count = self
+                    .sessions
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len();
                 if sess_count >= self.cfg.max_sessions {
-                    // Evict stale probe-only (never sent DATA) sessions before refusing real users.
                     let snapshot: Vec<(u32, Arc<Session>)> = self
                         .sessions
                         .read()
-                        .await
+                        .unwrap_or_else(|e| e.into_inner())
                         .iter()
                         .map(|(&id, s)| (id, Arc::clone(s)))
                         .collect();
                     let mut evicted = Vec::new();
                     for (id, s) in snapshot {
-                        if s.is_probe_stale().await {
-                            s.shutdown().await;
+                        if s.is_probe_stale() {
+                            s.shutdown();
                             evicted.push(id);
                             if evicted.len() >= 32 {
                                 break;
@@ -181,13 +209,19 @@ impl ServerState {
                         }
                     }
                     if !evicted.is_empty() {
-                        let mut w = self.sessions.write().await;
+                        let mut w = self.sessions.write().unwrap_or_else(|e| e.into_inner());
                         for id in evicted {
                             w.remove(&id);
                         }
                     }
-                    if self.sessions.read().await.len() >= self.cfg.max_sessions {
-                        return Some(build_error_response(&query, RCODE_REFUSED));
+                    if self
+                        .sessions
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .len()
+                        >= self.cfg.max_sessions
+                    {
+                        return DnsPacketAction::Reply(build_error_response(&query, RCODE_REFUSED));
                     }
                 }
                 let Some(sess) = Session::new(
@@ -198,57 +232,77 @@ impl ServerState {
                     Arc::clone(&self.stats),
                 ) else {
                     self.stats.dropped_bad.fetch_add(1, Ordering::Relaxed);
-                    return Some(build_error_response(&query, RCODE_FORMERR));
+                    return DnsPacketAction::Reply(build_error_response(&query, RCODE_FORMERR));
                 };
-                let ack = sess.hello_ack().await;
-                self.sessions.write().await.insert(hello.session_id, sess);
+                let ack = sess.hello_ack();
+                self.sessions
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(hello.session_id, sess);
                 let wire = ack.encode();
-                build_data_response(&query, carrier, &wire, enc, self.cfg.max_udp_payload).ok()
+                match build_data_response(&query, carrier, &wire, enc, self.cfg.max_udp_payload) {
+                    Ok(r) => DnsPacketAction::Reply(r),
+                    Err(_) => DnsPacketAction::Drop,
+                }
             }
             PKT_DATA | PKT_CLOSE => {
                 if payload.len() < 5 {
                     self.stats.dropped_bad.fetch_add(1, Ordering::Relaxed);
-                    return Some(build_error_response(&query, RCODE_FORMERR));
+                    return DnsPacketAction::Reply(build_error_response(&query, RCODE_FORMERR));
                 }
                 let sid = u32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]);
-                let Some(sess) = self.sessions.read().await.get(&sid).cloned() else {
-                    return Some(build_error_response(&query, RCODE_REFUSED));
+                let Some(sess) = self
+                    .sessions
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&sid)
+                    .cloned()
+                else {
+                    return DnsPacketAction::Reply(build_error_response(&query, RCODE_REFUSED));
                 };
                 let indexed = sess.uses_ext_window();
                 let eff_max_carrier =
                     carrier.max_response_payload_indexed(max_dns_msg, qname_wire_len, enc, indexed);
                 if eff_max_carrier == 0 {
-                    return Some(build_error_response(&query, RCODE_FORMERR));
+                    return DnsPacketAction::Reply(build_error_response(&query, RCODE_FORMERR));
                 }
-                let outcome = match sess.handle_client_packet(&payload).await {
+                let outcome = match sess.handle_client_packet(&payload) {
                     Ok(o) => o,
                     Err(()) => {
                         self.stats.dropped_bad.fetch_add(1, Ordering::Relaxed);
-                        return None;
+                        return DnsPacketAction::Drop;
                     }
                 };
                 if pkt_type == PKT_CLOSE {
-                    self.sessions.write().await.remove(&sid);
-                    // Reply with tiny NOERROR so recursive resolvers never retry CLOSE or mark NS lame.
-                    return build_data_response(
+                    self.sessions
+                        .write()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&sid);
+                    return match build_data_response(
                         &query,
                         carrier,
                         &[pack_meta(PKT_CLOSE)],
                         enc,
                         self.cfg.max_udp_payload,
-                    )
-                    .ok();
+                    ) {
+                        Ok(r) => DnsPacketAction::Reply(r),
+                        Err(_) => DnsPacketAction::Drop,
+                    };
                 }
                 match outcome {
-                    ClientPktOutcome::CachedReply(resp_payload) => build_data_response_indexed(
-                        &query,
-                        carrier,
-                        &resp_payload,
-                        enc,
-                        self.cfg.max_udp_payload,
-                        indexed,
-                    )
-                    .ok(),
+                    ClientPktOutcome::CachedReply(resp_payload) => {
+                        match build_data_response_indexed(
+                            &query,
+                            carrier,
+                            &resp_payload,
+                            enc,
+                            self.cfg.max_udp_payload,
+                            indexed,
+                        ) {
+                            Ok(r) => DnsPacketAction::Reply(r),
+                            Err(_) => DnsPacketAction::Drop,
+                        }
+                    }
                     ClientPktOutcome::Processed {
                         had_work,
                         seq,
@@ -259,21 +313,69 @@ impl ServerState {
                         } else {
                             Duration::from_millis(self.cfg.poll_hold_ms)
                         };
-                        let resp_payload = sess.build_response_packet(eff_max_carrier, hold).await?;
-                        sess.cache_response(seq, pkt_hash, resp_payload.clone()).await;
-                        build_data_response_indexed(
-                            &query,
-                            carrier,
-                            &resp_payload,
-                            enc,
-                            self.cfg.max_udp_payload,
-                            indexed,
-                        )
-                        .ok()
+                        match sess.try_build_or_park(eff_max_carrier, hold, Some((seq, pkt_hash))) {
+                            ResponsePlan::Ready(resp_payload) => match build_data_response_indexed(
+                                &query,
+                                carrier,
+                                &resp_payload,
+                                enc,
+                                self.cfg.max_udp_payload,
+                                indexed,
+                            ) {
+                                Ok(r) => DnsPacketAction::Reply(r),
+                                Err(_) => DnsPacketAction::Drop,
+                            },
+                            ResponsePlan::Park { rx, wait } => DnsPacketAction::Park {
+                                sess,
+                                query,
+                                carrier,
+                                enc,
+                                indexed,
+                                eff_max_carrier,
+                                cache_key: (seq, pkt_hash),
+                                rx,
+                                wait,
+                            },
+                            ResponsePlan::Closed => DnsPacketAction::Drop,
+                        }
                     }
                 }
             }
-            _ => Some(build_error_response(&query, RCODE_FORMERR)),
+            _ => DnsPacketAction::Reply(build_error_response(&query, RCODE_FORMERR)),
+        }
+    }
+
+    pub async fn handle_dns_packet(
+        self: &Arc<Self>,
+        raw: &[u8],
+        max_reply_override: Option<usize>,
+    ) -> Option<Vec<u8>> {
+        match self.handle_dns_packet_sync(raw, max_reply_override) {
+            DnsPacketAction::Reply(r) => Some(r),
+            DnsPacketAction::Drop => None,
+            DnsPacketAction::Park {
+                sess,
+                query,
+                carrier,
+                enc,
+                indexed,
+                eff_max_carrier,
+                cache_key,
+                rx,
+                wait,
+            } => {
+                let _ = tokio::time::timeout(wait, rx).await;
+                let resp_payload = sess.build_response_now(eff_max_carrier, Some(cache_key))?;
+                build_data_response_indexed(
+                    &query,
+                    carrier,
+                    &resp_payload,
+                    enc,
+                    self.cfg.max_udp_payload,
+                    indexed,
+                )
+                .ok()
+            }
         }
     }
 }
@@ -303,18 +405,67 @@ fn bind_udp_socket(addr: SocketAddr, reuse_port: bool) -> std::io::Result<UdpSoc
 
 async fn run_udp_worker(state: Arc<ServerState>, sock: Arc<UdpSocket>) {
     let mut buf = vec![0u8; 4096];
+    let max_udp_payload = state.cfg.max_udp_payload;
     loop {
-        let Ok((n, peer)) = sock.recv_from(&mut buf).await else {
+        let Ok((first_n, first_peer)) = sock.recv_from(&mut buf).await else {
             continue;
         };
-        let pkt = buf[..n].to_vec();
-        let st = Arc::clone(&state);
-        let sk = Arc::clone(&sock);
-        tokio::spawn(async move {
-            if let Some(reply) = st.handle_dns_packet(&pkt, None).await {
-                let _ = sk.send_to(&reply, peer).await;
+        let mut n = first_n;
+        let mut peer = first_peer;
+        let mut drained = 0usize;
+        loop {
+            match state.handle_dns_packet_sync(&buf[..n], None) {
+                DnsPacketAction::Reply(reply) => {
+                    if sock.try_send_to(&reply, peer).is_err() {
+                        let _ = sock.send_to(&reply, peer).await;
+                    }
+                }
+                DnsPacketAction::Park {
+                    sess,
+                    query,
+                    carrier,
+                    enc,
+                    indexed,
+                    eff_max_carrier,
+                    cache_key,
+                    rx,
+                    wait,
+                } => {
+                    let sk = Arc::clone(&sock);
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(wait, rx).await;
+                        if let Some(resp_payload) =
+                            sess.build_response_now(eff_max_carrier, Some(cache_key))
+                        {
+                            if let Ok(reply) = build_data_response_indexed(
+                                &query,
+                                carrier,
+                                &resp_payload,
+                                enc,
+                                max_udp_payload,
+                                indexed,
+                            ) {
+                                if sk.try_send_to(&reply, peer).is_err() {
+                                    let _ = sk.send_to(&reply, peer).await;
+                                }
+                            }
+                        }
+                    });
+                }
+                DnsPacketAction::Drop => {}
             }
-        });
+            drained += 1;
+            if drained >= 32 {
+                break;
+            }
+            match sock.try_recv_from(&mut buf) {
+                Ok((next_n, next_peer)) => {
+                    n = next_n;
+                    peer = next_peer;
+                }
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -322,7 +473,7 @@ async fn handle_tcp_dns_conn(state: Arc<ServerState>, stream: TcpStream) {
     let _ = stream.set_nodelay(true);
     let (mut rd, wr) = stream.into_split();
     let wr = Arc::new(tokio::sync::Mutex::new(wr));
-    let conn_sem = Arc::new(Semaphore::new(64));
+    let conn_sem = Arc::new(Semaphore::new(128));
     loop {
         let mut len_buf = [0u8; 2];
         match tokio::time::timeout(Duration::from_secs(30), rd.read_exact(&mut len_buf)).await {
@@ -345,7 +496,7 @@ async fn handle_tcp_dns_conn(state: Arc<ServerState>, stream: TcpStream) {
         let wr_c = Arc::clone(&wr);
         tokio::spawn(async move {
             let _permit = permit;
-            if let Some(reply) = st.handle_dns_packet(&qbuf, Some(8192)).await {
+            if let Some(reply) = st.handle_dns_packet(&qbuf, Some(16384)).await {
                 if reply.len() <= u16::MAX as usize {
                     let rlen = (reply.len() as u16).to_be_bytes();
                     let mut out = Vec::with_capacity(2 + reply.len());
@@ -416,19 +567,22 @@ pub async fn run_server(state: Arc<ServerState>) -> Result<(), String> {
             let snapshot: Vec<(u32, Arc<Session>)> = gc_state
                 .sessions
                 .read()
-                .await
+                .unwrap_or_else(|e| e.into_inner())
                 .iter()
                 .map(|(&id, s)| (id, Arc::clone(s)))
                 .collect();
             let mut expired = Vec::new();
             for (id, s) in snapshot {
-                if s.is_idle(idle_dur).await {
-                    s.shutdown().await;
+                if s.is_idle(idle_dur) {
+                    s.shutdown();
                     expired.push(id);
                 }
             }
             if !expired.is_empty() {
-                let mut w = gc_state.sessions.write().await;
+                let mut w = gc_state
+                    .sessions
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner());
                 for id in expired {
                     w.remove(&id);
                 }
@@ -445,7 +599,11 @@ pub async fn run_server(state: Arc<ServerState>) -> Result<(), String> {
             tick.tick().await;
             loop {
                 tick.tick().await;
-                let sessions = st.sessions.read().await.len();
+                let sessions = st
+                    .sessions
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .len();
                 let s = &st.stats;
                 eprintln!(
                     "[reidns] stats sessions={sessions} streams={} q={} tunnel={} tx={}B rx={}B fec_rec={} benign={} bad={}",

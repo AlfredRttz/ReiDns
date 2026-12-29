@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "reidns-bench"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "rand_core",
  "reidns-proto",
@@ -547,7 +547,7 @@ dependencies = [
 
 [[package]]
 name = "reidns-client"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "base64",
  "blake3",
@@ -564,7 +564,7 @@ dependencies = [
 
 [[package]]
 name = "reidns-proto"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "base64",
  "blake3",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "reidns-server"
-version = "0.6.5"
+version = "0.7.0"
 dependencies = [
  "base64",
  "blake3",

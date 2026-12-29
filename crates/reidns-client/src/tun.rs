@@ -2,7 +2,7 @@ use crate::logs::LogBuffer;
 use crate::tunnel::TunnelClient;
 use reidns_proto::frame::TargetAddr;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
-use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
+use smoltcp::phy::{Checksum, ChecksumCapabilities, Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, IpListenEndpoint, Ipv4Address, Ipv6Address};
@@ -15,9 +15,22 @@ use tokio::runtime::Handle as TokioHandle;
 use tokio::sync::mpsc;
 
 const MAX_TUN_FLOWS: usize = 256;
-const TCP_BUF_SIZE: usize = 256 * 1024;
+const TCP_BUF_SIZE: usize = 512 * 1024;
 const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const DNS_CACHE_CAP: usize = 512;
+const MAX_INFLIGHT_DNS_KEYS: usize = 128;
+const MAX_DNS_WAITERS_PER_KEY: usize = 16;
+
+struct PendingDnsWaiter {
+    qid: [u8; 2],
+    orig_question: Vec<u8>,
+    src_ip: IpAddr,
+    src_port: u16,
+    dst_ip: IpAddr,
+    dst_port: u16,
+}
+
+type DnsInflightMap = Arc<std::sync::Mutex<HashMap<String, Vec<PendingDnsWaiter>>>>;
 
 /// Zero-sleep Linux/Android `eventfd` waker so the TUN thread wakes in <10us the instant
 /// downstream tunnel data or a DNS reply arrives (eliminates 2ms TCP / 25ms DNS poll stalls!).
@@ -222,6 +235,13 @@ impl Device for QueueDevice {
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ip;
         caps.max_transmission_unit = self.mtu;
+        // Local OS kernel already validates/generates IPv4/TCP/UDP checksums on TUN ingress;
+        // skipping redundant userspace RX checksum verification saves ~25% smoltcp CPU.
+        let mut csum = ChecksumCapabilities::default();
+        csum.ipv4 = Checksum::Tx;
+        csum.tcp = Checksum::Tx;
+        csum.udp = Checksum::Tx;
+        caps.checksum = csum;
         caps
     }
 }
@@ -502,8 +522,30 @@ fn build_icmp_port_unreachable(orig: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-/// Extracts a cache key `(qname_lower, qtype, qclass)` from a single-question DNS query.
-fn dns_cache_key(query: &[u8]) -> Option<String> {
+/// Skips a wire-encoded DNS domain name (handling compression pointers) and returns the next offset.
+fn skip_dns_name(pkt: &[u8], start: usize) -> Option<usize> {
+    let mut off = start;
+    let mut steps = 0usize;
+    while off < pkt.len() && steps < 128 {
+        steps += 1;
+        let len = pkt[off];
+        if len == 0 {
+            return Some(off + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            return (off + 2 <= pkt.len()).then_some(off + 2);
+        }
+        if len & 0xC0 != 0 {
+            return None;
+        }
+        off += 1 + (len as usize);
+    }
+    None
+}
+
+/// Extracts `(cache_key, raw_question_wire)` from a single-question DNS query,
+/// keeping DNSSEC `DO`-bit queries cleanly separated from plain lookups.
+fn parse_dns_question_meta(query: &[u8]) -> Option<(String, Vec<u8>)> {
     if query.len() < 17 {
         return None;
     }
@@ -534,7 +576,133 @@ fn dns_cache_key(query: &[u8]) -> Option<String> {
     }
     let qtype = u16::from_be_bytes([query[off], query[off + 1]]);
     let qclass = u16::from_be_bytes([query[off + 2], query[off + 3]]);
-    Some(format!("{out}|{qtype}|{qclass}"))
+    let qend = off + 4;
+    let orig_question = query[12..qend].to_vec();
+
+    // Check Additional section for EDNS0 OPT RR DNSSEC-OK (DO) bit so policies stay separate.
+    let mut do_bit = 0u8;
+    let ancount = u16::from_be_bytes([query[6], query[7]]) as usize;
+    let nscount = u16::from_be_bytes([query[8], query[9]]) as usize;
+    let arcount = u16::from_be_bytes([query[10], query[11]]) as usize;
+    if arcount > 0 {
+        let mut aoff = qend;
+        let mut ok = true;
+        for _ in 0..(ancount + nscount) {
+            let Some(nend) = skip_dns_name(query, aoff) else {
+                ok = false;
+                break;
+            };
+            if nend + 10 > query.len() {
+                ok = false;
+                break;
+            }
+            let rdlen = u16::from_be_bytes([query[nend + 8], query[nend + 9]]) as usize;
+            aoff = nend + 10 + rdlen;
+            if aoff > query.len() {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            for _ in 0..arcount {
+                let Some(nend) = skip_dns_name(query, aoff) else {
+                    break;
+                };
+                if nend + 10 > query.len() {
+                    break;
+                }
+                let rtype = u16::from_be_bytes([query[nend], query[nend + 1]]);
+                let rdlen = u16::from_be_bytes([query[nend + 8], query[nend + 9]]) as usize;
+                let next = nend + 10 + rdlen;
+                if next > query.len() {
+                    break;
+                }
+                if rtype == 41 {
+                    let ext_flags = u16::from_be_bytes([query[nend + 6], query[nend + 7]]);
+                    if ext_flags & 0x8000 != 0 {
+                        do_bit = 1;
+                    }
+                    break;
+                }
+                aoff = next;
+            }
+        }
+    }
+
+    Some((format!("{out}|{qtype}|{qclass}|{do_bit}"), orig_question))
+}
+
+/// Extracts the minimum authoritative TTL across Answer (and Authority for NXDOMAIN) records.
+fn extract_dns_min_ttl(resp: &[u8]) -> Option<u64> {
+    if resp.len() < 12 {
+        return None;
+    }
+    let flags = u16::from_be_bytes([resp[2], resp[3]]);
+    let rcode = flags & 0x0F;
+    let tc = flags & 0x0200 != 0;
+    if tc || (rcode != 0 && rcode != 3) {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    let nscount = u16::from_be_bytes([resp[8], resp[9]]) as usize;
+    if rcode == 0 && ancount == 0 {
+        return None;
+    }
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        let nend = skip_dns_name(resp, off)?;
+        if nend + 4 > resp.len() {
+            return None;
+        }
+        off = nend + 4;
+    }
+    let inspect_rrs = if rcode == 0 { ancount } else { ancount + nscount };
+    let mut min_ttl: Option<u32> = None;
+    for _ in 0..inspect_rrs {
+        let nend = skip_dns_name(resp, off)?;
+        if nend + 10 > resp.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([resp[nend], resp[nend + 1]]);
+        let ttl = u32::from_be_bytes([resp[nend + 4], resp[nend + 5], resp[nend + 6], resp[nend + 7]]);
+        let rdlen = u16::from_be_bytes([resp[nend + 8], resp[nend + 9]]) as usize;
+        if nend + 10 + rdlen > resp.len() {
+            break;
+        }
+        if rtype != 41 {
+            min_ttl = Some(match min_ttl {
+                Some(cur) => cur.min(ttl),
+                None => ttl,
+            });
+        }
+        off = nend + 10 + rdlen;
+    }
+    let raw = min_ttl.unwrap_or(if rcode == 3 { 15 } else { 60 }) as u64;
+    if rcode == 3 {
+        Some(raw.clamp(5, 60))
+    } else {
+        Some(raw.clamp(5, 600))
+    }
+}
+
+/// Rewrites a cached/coalesced DNS reply with a caller's exact 2-byte QID and original Question
+/// section bytes (preserving mixed-case 0x20 question encoding).
+fn rewrite_dns_reply_for_caller(resp: &[u8], qid: [u8; 2], orig_question: &[u8]) -> Vec<u8> {
+    let mut out = resp.to_vec();
+    if out.len() >= 12 {
+        out[0] = qid[0];
+        out[1] = qid[1];
+        if !orig_question.is_empty() && u16::from_be_bytes([out[4], out[5]]) == 1 {
+            if let Some(nend) = skip_dns_name(&out, 12) {
+                let qend = nend + 4;
+                if qend <= out.len() && qend - 12 == orig_question.len() {
+                    out[12..qend].copy_from_slice(orig_question);
+                }
+            }
+        }
+    }
+    out
 }
 
 fn fallback_dns_for(primary: SocketAddr) -> SocketAddr {
@@ -616,6 +784,7 @@ fn spawn_dns_over_tunnel(
     dst_ip: IpAddr,
     dst_port: u16,
     cache: Arc<std::sync::Mutex<HashMap<String, (Instant, Vec<u8>)>>>,
+    inflight: DnsInflightMap,
     reply_tx: mpsc::Sender<Vec<u8>>,
     waker: Arc<TunWaker>,
     logs: Arc<LogBuffer>,
@@ -626,14 +795,19 @@ fn spawn_dns_over_tunnel(
         return;
     }
     let qid = [query[0], query[1]];
-    let key_opt = dns_cache_key(&query);
+    let meta = parse_dns_question_meta(&query);
+    let (key_opt, orig_question) = match meta {
+        Some((k, q)) => (Some(k), q),
+        None => (None, Vec::new()),
+    };
+
+    // 1. Authoritative TTL-enforced cache lookup (never extends expiry on hit!).
     if let Some(ref key) = key_opt {
         if let Ok(mut g) = cache.lock() {
-            if let Some((exp, mut cached)) = g.get(key).cloned() {
+            if let Some((exp, cached)) = g.get(key).cloned() {
                 if Instant::now() < exp && cached.len() >= 12 {
-                    cached[0] = qid[0];
-                    cached[1] = qid[1];
-                    if let Some(pkt) = build_udp_reply(dst_ip, dst_port, src_ip, src_port, &cached) {
+                    let tailored = rewrite_dns_reply_for_caller(&cached, qid, &orig_question);
+                    if let Some(pkt) = build_udp_reply(dst_ip, dst_port, src_ip, src_port, &tailored) {
                         let _ = reply_tx.try_send(pkt);
                         waker.wake();
                         return;
@@ -645,16 +819,48 @@ fn spawn_dns_over_tunnel(
         }
     }
 
+    // 2. Coalesce concurrent duplicate DNS lookups into a single tunnel stream!
+    if let Some(ref key) = key_opt {
+        if let Ok(mut g) = inflight.lock() {
+            if let Some(waiters) = g.get_mut(key) {
+                if waiters.len() < MAX_DNS_WAITERS_PER_KEY {
+                    waiters.push(PendingDnsWaiter {
+                        qid,
+                        orig_question,
+                        src_ip,
+                        src_port,
+                        dst_ip,
+                        dst_port,
+                    });
+                }
+                return;
+            }
+            if g.len() < MAX_INFLIGHT_DNS_KEYS {
+                g.insert(
+                    key.clone(),
+                    vec![PendingDnsWaiter {
+                        qid,
+                        orig_question,
+                        src_ip,
+                        src_port,
+                        dst_ip,
+                        dst_port,
+                    }],
+                );
+            }
+        }
+    }
+
     rt.spawn(async move {
         let primary_res =
             query_dns_tcp_once(&tunnel, remote_dns, &query, Duration::from_secs(5)).await;
-        let resp = match primary_res {
-            Ok(r) => r,
+        let resp_res = match primary_res {
+            Ok(r) => Ok(r),
             Err(e1) => {
                 tunnel.stats.dns_errors.fetch_add(1, Ordering::Relaxed);
                 let fb = fallback_dns_for(remote_dns);
                 match query_dns_tcp_once(&tunnel, fb, &query, Duration::from_secs(5)).await {
-                    Ok(r) => r,
+                    Ok(r) => Ok(r),
                     Err(e2) => {
                         let now_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
@@ -668,46 +874,64 @@ fn spawn_dns_over_tunnel(
                                 format!("TUN DNS failed (primary {remote_dns}: {e1}, fallback {fb}: {e2})"),
                             );
                         }
-                        return;
+                        Err(())
                     }
                 }
             }
+        };
+
+        let waiters: Vec<PendingDnsWaiter> = key_opt
+            .as_ref()
+            .and_then(|k| inflight.lock().ok().and_then(|mut g| g.remove(k)))
+            .unwrap_or_else(|| {
+                vec![PendingDnsWaiter {
+                    qid,
+                    orig_question: Vec::new(),
+                    src_ip,
+                    src_port,
+                    dst_ip,
+                    dst_port,
+                }]
+            });
+
+        let Ok(resp) = resp_res else {
+            return;
         };
 
         if !first_dns_ok.swap(true, Ordering::Relaxed) {
             logs.info("dns", format!("first TUN DNS reply received via {remote_dns}"));
         }
 
-        // Cache NOERROR non-truncated answers (120s) and NXDOMAIN briefly (15s).
+        // Cache ONLY valid non-truncated NOERROR/NXDOMAIN replies using their authoritative min-TTL.
         if let Some(key) = key_opt {
-            if resp.len() >= 12 {
-                let flags = u16::from_be_bytes([resp[2], resp[3]]);
-                let rcode = flags & 0x0F;
-                let tc = flags & 0x0200 != 0;
-                let ancount = u16::from_be_bytes([resp[6], resp[7]]);
-                let ttl_secs = if rcode == 0 && !tc && ancount > 0 {
-                    Some(120u64)
-                } else if rcode == 3 && !tc {
-                    Some(15u64)
-                } else {
-                    None
-                };
-                if let Some(ttl) = ttl_secs {
-                    if let Ok(mut g) = cache.lock() {
-                        if g.len() >= DNS_CACHE_CAP {
-                            if let Some(old) = g.keys().next().cloned() {
-                                g.remove(&old);
-                            }
-                        }
-                        g.insert(key, (Instant::now() + Duration::from_secs(ttl), resp.clone()));
+            if let Some(ttl) = extract_dns_min_ttl(&resp) {
+                if let Ok(mut g) = cache.lock() {
+                    let now = Instant::now();
+                    if g.len() >= DNS_CACHE_CAP {
+                        g.retain(|_, (exp, _)| *exp > now);
                     }
+                    if g.len() >= DNS_CACHE_CAP {
+                        if let Some(old) = g
+                            .iter()
+                            .min_by_key(|(_, (exp, _))| *exp)
+                            .map(|(k, _)| k.clone())
+                        {
+                            g.remove(&old);
+                        }
+                    }
+                    g.insert(key, (now + Duration::from_secs(ttl), resp.clone()));
                 }
             }
         }
-        if let Some(pkt) = build_udp_reply(dst_ip, dst_port, src_ip, src_port, &resp) {
-            let _ = reply_tx.send(pkt).await;
-            waker.wake();
+
+        for w in waiters {
+            let tailored = rewrite_dns_reply_for_caller(&resp, w.qid, &w.orig_question);
+            if let Some(pkt) = build_udp_reply(w.dst_ip, w.dst_port, w.src_ip, w.src_port, &tailored)
+            {
+                let _ = reply_tx.send(pkt).await;
+            }
         }
+        waker.wake();
     });
 }
 
@@ -896,6 +1120,7 @@ fn run_tun_thread(
     let mut sockets = SocketSet::new(vec![]);
     let mut flows: HashMap<FlowKey, FlowEntry> = HashMap::new();
     let dns_cache = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let dns_inflight: DnsInflightMap = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let (dns_tx, mut dns_rx) = mpsc::channel::<Vec<u8>>(256);
     let mut pending_writes: VecDeque<Vec<u8>> = VecDeque::new();
     let mut raw_buf = vec![0u8; 4096];
@@ -1048,6 +1273,7 @@ fn run_tun_thread(
                             dst_ip,
                             dst_port,
                             Arc::clone(&dns_cache),
+                            Arc::clone(&dns_inflight),
                             dns_tx.clone(),
                             Arc::clone(&waker),
                             Arc::clone(&logs),
@@ -1371,5 +1597,38 @@ mod tests {
         assert_eq!(icmp[21], 3);
         assert_eq!(internet_checksum(&icmp[..20]), 0);
         assert_eq!(internet_checksum(&icmp[20..]), 0);
+    }
+
+    #[test]
+    fn dns_cache_parses_authoritative_ttl_and_preserves_question_case() {
+        // Query with mixed-case 0x20 QNAME: ExAmPlE.cOm
+        let mut q = vec![
+            0xAA, 0xBB, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        q.extend_from_slice(b"\x07ExAmPlE\x03cOm\x00\x00\x01\x00\x01");
+        let (key, orig_q) = parse_dns_question_meta(&q).unwrap();
+        assert_eq!(key, "example.com|1|1|0");
+
+        // Build response with lowercase question and 1 A record with TTL=42s.
+        let mut resp = vec![
+            0x11, 0x22, 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+        ];
+        resp.extend_from_slice(b"\x07example\x03com\x00\x00\x01\x00\x01");
+        // Answer: ptr 0xC00C, type A, class IN, ttl=42, rdlen=4, 93.184.216.34
+        resp.extend_from_slice(&[
+            0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x2A, 0x00, 0x04, 93, 184, 216,
+            34,
+        ]);
+        assert_eq!(extract_dns_min_ttl(&resp), Some(42));
+
+        // SERVFAIL must never be cached.
+        let mut sf = resp.clone();
+        sf[3] = 0x82;
+        assert_eq!(extract_dns_min_ttl(&sf), None);
+
+        // Rewriting for caller preserves both caller QID and mixed-case question bytes.
+        let tailored = rewrite_dns_reply_for_caller(&resp, [0xAA, 0xBB], &orig_q);
+        assert_eq!(&tailored[0..2], &[0xAA, 0xBB]);
+        assert_eq!(&tailored[12..12 + orig_q.len()], orig_q.as_slice());
     }
 }

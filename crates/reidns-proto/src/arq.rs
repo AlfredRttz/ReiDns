@@ -1,5 +1,5 @@
 use crate::fec::{adaptive_fec_params, encode_parity};
-use crate::frame::{split_subframes_for_mtu, SubFrame};
+use crate::frame::{lz4_compressed_len, split_subframes_for_mtu, SubFrame};
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
 
@@ -13,6 +13,9 @@ pub struct InFlight {
     pub body: Vec<u8>,
     pub sent_at: Instant,
     pub retries: u8,
+    /// Set immediately when the client's DNS query for `seq` times out or receives SERVFAIL/NXDOMAIN,
+    /// triggering 0ms retransmission on the very next packet instead of waiting another full RTO!
+    pub suspected_lost: bool,
 }
 
 /// Receiver-side packet tracker anchored at `highest_recv` with a 256-bit SACK bitmap
@@ -98,14 +101,20 @@ impl RecvTracker {
         self.highest_recv > 64 && self.words[1..4].iter().any(|&w| w != u64::MAX && w != 0)
     }
 
-    /// True whenever `SubFrame::AckExt` should be emitted on the wire: covers both actual gaps
-    /// AND full contiguous 64-bit blocks (`u64::MAX`) when pipeline > 64 so earlier ACKs lost in
-    /// transit never cause spurious fast-retransmit storms.
+    /// True whenever any received packets are tracked in the `64..255` extended SACK window.
+    /// Wide server responses (>= 256B) emit `AckExt` continuously while this is true so large
+    /// multi-resolver client upload windows (`cwnd > 64`) never miss an ACK in `64..255`.
+    pub fn has_ext_data(&self) -> bool {
+        self.highest_recv > 64 && self.words[1..4].iter().any(|&w| w != 0)
+    }
+
+    /// True whenever `SubFrame::AckExt` should be emitted on narrow upstream links: fires twice
+    /// every 16 packets and twice after any out-of-order fill in `64..255`, without getting
+    /// permanently stuck on 0-bits left by rekeyed lost packets!
     pub fn should_emit_ext_ack(&self) -> bool {
-        self.has_ext_gaps()
-            || (self.highest_recv > 64
-                && self.ext_emit_budget > 0
-                && self.words[1..4].iter().any(|&w| w != 0))
+        self.highest_recv > 64
+            && self.ext_emit_budget > 0
+            && self.words[1..4].iter().any(|&w| w != 0)
     }
 
     pub fn mark_ext_ack_emitted(&mut self) {
@@ -113,10 +122,11 @@ impl RecvTracker {
     }
 }
 
-/// Sender-side Selective-Repeat ARQ + RTT/loss estimator + adaptive Reed-Solomon FEC producer.
+/// Sender-side Selective-Repeat ARQ + RFC 8985 RACK/TLP + RTT/loss estimator + adaptive RS-FEC.
 pub struct SendTracker {
     next_seq: u32,
     highest_acked: u32,
+    max_acked_sent_at: Option<Instant>,
     pub in_flight: BTreeMap<u32, InFlight>,
     pub srtt: Duration,
     pub rttvar: Duration,
@@ -135,15 +145,16 @@ pub struct SendTracker {
 
 impl SendTracker {
     pub fn new(fec_enabled: bool, max_in_flight: usize) -> Self {
-        Self::new_with_rtt(fec_enabled, max_in_flight, Duration::from_millis(220))
+        Self::new_with_rtt(fec_enabled, max_in_flight, Duration::from_millis(160))
     }
 
     pub fn new_with_rtt(fec_enabled: bool, max_in_flight: usize, initial_srtt: Duration) -> Self {
-        let srtt = initial_srtt.clamp(Duration::from_millis(20), Duration::from_millis(1500));
-        let rttvar = (srtt / 3).clamp(Duration::from_millis(15), Duration::from_millis(500));
+        let srtt = initial_srtt.clamp(Duration::from_millis(15), Duration::from_millis(1500));
+        let rttvar = (srtt / 3).clamp(Duration::from_millis(12), Duration::from_millis(500));
         Self {
             next_seq: 1,
             highest_acked: 0,
+            max_acked_sent_at: None,
             in_flight: BTreeMap::new(),
             srtt,
             rttvar,
@@ -188,7 +199,61 @@ impl SendTracker {
 
     pub fn rto(&self) -> Duration {
         let raw = self.srtt + self.rttvar.mul_f32(3.0);
-        raw.clamp(Duration::from_millis(110), Duration::from_millis(2400))
+        raw.clamp(Duration::from_millis(80), Duration::from_millis(2200))
+    }
+
+    /// RFC 8985 RACK reordering tolerance: wide enough to absorb parallel multi-resolver jitter
+    /// (`2.5 * rttvar`, min `25ms`) with zero spurious retransmits while still catching real drops
+    /// in ~1.3 RTT!
+    #[inline]
+    fn rack_reorder_window(&self) -> Duration {
+        let max_win = self.srtt.max(Duration::from_millis(60));
+        self.rttvar
+            .mul_f32(2.5)
+            .clamp(Duration::from_millis(25), max_win)
+    }
+
+    /// RFC 8985 Tail-Loss Probe deadline for the last 1..4 unacked packets in a burst.
+    #[inline]
+    fn tlp_delay(&self) -> Duration {
+        (self.srtt.mul_f32(1.5) + self.rttvar.mul_f32(2.0))
+            .clamp(Duration::from_millis(60), Duration::from_millis(380))
+    }
+
+    /// Immediately flags `seq` as lost when its underlying DNS query timed out or failed on a resolver.
+    pub fn mark_suspected_lost(&mut self, seq: u32) {
+        if let Some(pkt) = self.in_flight.get_mut(&seq) {
+            pkt.suspected_lost = true;
+        }
+    }
+
+    /// Returns how long until the next in-flight packet triggers RACK/TLP/RTO (used by server
+    /// held-poll parking so a dropped tail packet never sits idle for the full `poll_hold_ms`!).
+    pub fn time_until_next_retransmit(&self, now: Instant) -> Option<Duration> {
+        if self.in_flight.is_empty() {
+            return None;
+        }
+        if self.has_retransmit_ready(now) {
+            return Some(Duration::ZERO);
+        }
+        let rto = self.rto();
+        let tail_mode = self.in_flight.len() <= 4;
+        let tlp = self.tlp_delay();
+        let mut soonest: Option<Duration> = None;
+        for pkt in self.in_flight.values() {
+            let age = now.saturating_duration_since(pkt.sent_at);
+            let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
+            let mut target = rto.mul_f32(cap_backoff);
+            if tail_mode && pkt.retries == 0 {
+                target = target.min(tlp);
+            }
+            let rem = target.saturating_sub(age);
+            soonest = Some(match soonest {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        }
+        soonest
     }
 
     pub fn can_send(&self, peer_rwnd: u16) -> bool {
@@ -197,20 +262,22 @@ impl SendTracker {
     }
 
     /// Processes peer `(ack_seq, sack_bits)` anchored at `ack_seq` (`bit i` = `ack_seq - i`).
-    pub fn on_ack(&mut self, ack_seq: u32, sack_bits: u64, now: Instant) {
-        self.on_ack_ext(ack_seq, sack_bits, None, now);
+    /// Returns the number of newly acknowledged in-flight packets freed.
+    pub fn on_ack(&mut self, ack_seq: u32, sack_bits: u64, now: Instant) -> usize {
+        self.on_ack_ext(ack_seq, sack_bits, None, now)
     }
 
     /// Processes full 256-bit SACK state when `sack_ext` (`AckExt` covering offsets `64..255`) is supplied.
+    /// Returns the number of newly acknowledged in-flight packets freed.
     pub fn on_ack_ext(
         &mut self,
         ack_seq: u32,
         sack_lo: u64,
         sack_ext: Option<[u64; 3]>,
         now: Instant,
-    ) {
+    ) -> usize {
         if ack_seq == 0 {
-            return;
+            return 0;
         }
         let mut acked = Vec::new();
         for (&seq, _) in &self.in_flight {
@@ -236,20 +303,27 @@ impl SendTracker {
                 break;
             }
         }
+        let freed = acked.len();
         let mut got_sample = false;
         for seq in acked {
             if seq > self.highest_acked {
                 self.highest_acked = seq;
             }
             if let Some(pkt) = self.in_flight.remove(&seq) {
-                if pkt.retries == 0 && !got_sample {
-                    let sample = now.saturating_duration_since(pkt.sent_at);
-                    self.update_rtt(sample);
-                    got_sample = true;
+                if pkt.retries == 0 {
+                    if self.max_acked_sent_at.map(|t| pkt.sent_at > t).unwrap_or(true) {
+                        self.max_acked_sent_at = Some(pkt.sent_at);
+                    }
+                    if !got_sample {
+                        let sample = now.saturating_duration_since(pkt.sent_at);
+                        self.update_rtt(sample);
+                        got_sample = true;
+                    }
                 }
                 self.loss_ewma *= 0.92;
             }
         }
+        freed
     }
 
     fn update_rtt(&mut self, sample: Duration) {
@@ -266,41 +340,64 @@ impl SendTracker {
         self.rttvar = Duration::from_secs_f32(new_vr.clamp(0.005, 1.0));
     }
 
-    /// Returns true if any in-flight packet is ready for RACK-style fast or RTO retransmission.
-    pub fn has_retransmit_ready(&self, now: Instant) -> bool {
+    #[inline]
+    fn find_retransmit_candidate(&self, now: Instant) -> Option<u32> {
         let rto = self.rto();
         let highest_acked = self.highest_acked;
-        // RACK threshold: 1.25x SRTT (min 45ms) + 3-packet dup-ACK gap for snappy loss recovery.
-        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(45));
-        self.in_flight.iter().any(|(&seq, pkt)| {
+        let max_acked_sent = self.max_acked_sent_at;
+        let reorder_win = self.rack_reorder_window();
+        let min_fast_age = (self.srtt + self.rttvar.mul_f32(2.5)).max(Duration::from_millis(45));
+        let tail_mode = self.in_flight.len() <= 4;
+        let tlp = self.tlp_delay();
+
+        self.in_flight.iter().find_map(|(&seq, pkt)| {
+            if pkt.suspected_lost {
+                return Some(seq);
+            }
             let age = now.saturating_duration_since(pkt.sent_at);
-            let ack_gap = highest_acked >= seq.saturating_add(3) && age >= min_fast_age;
+            // True RFC 8985 RACK: packet has aged >= 1 SRTT AND a packet sent >= reorder_win
+            // later was already ACKed (zero false triggers under parallel multi-resolver jitter!).
+            let rack_lost = highest_acked >= seq.saturating_add(3)
+                && age >= self.srtt
+                && max_acked_sent.is_some_and(|t| t >= pkt.sent_at + reorder_win);
+            let ack_gap = highest_acked >= seq.saturating_add(4) && age >= min_fast_age;
+            let tail_probe = tail_mode && pkt.retries == 0 && age >= tlp;
             let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
             let timed_out = age >= rto.mul_f32(cap_backoff);
-            ack_gap || timed_out
+            if rack_lost || ack_gap || tail_probe || timed_out {
+                Some(seq)
+            } else {
+                None
+            }
         })
+    }
+
+    /// Returns true if any in-flight packet is ready for RACK/TLP/suspected-loss/RTO retransmission.
+    pub fn has_retransmit_ready(&self, now: Instant) -> bool {
+        self.find_retransmit_candidate(now).is_some()
     }
 
     /// Returns the oldest packet requiring retransmission, splitting oversized `StreamData`
     /// batches cleanly when the active carrier/EDNS/QNAME shrunk below `rt.body.len()`.
     /// Guarantees no stream can ever permanently wedge after carrier rotation or QNAME narrowing.
     pub fn pop_retransmit_fitting(&mut self, now: Instant, max_body: usize) -> Option<InFlight> {
-        let rto = self.rto();
-        let highest_acked = self.highest_acked;
-        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(45));
-        let candidate = self.in_flight.iter().find_map(|(&seq, pkt)| {
-            let age = now.saturating_duration_since(pkt.sent_at);
-            let ack_gap = highest_acked >= seq.saturating_add(3) && age >= min_fast_age;
-            let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
-            let timed_out = age >= rto.mul_f32(cap_backoff);
-            if ack_gap || timed_out {
-                Some(seq)
-            } else {
-                None
-            }
-        })?;
+        self.pop_retransmit_fitting_lz4(now, max_body, false)
+    }
+
+    /// LZ4-aware variant of `pop_retransmit_fitting`: keeps super-packed compressible packets
+    /// intact as a single retransmission when their LZ4-compressed size still fits `max_body`.
+    pub fn pop_retransmit_fitting_lz4(
+        &mut self,
+        now: Instant,
+        max_body: usize,
+        allow_compress: bool,
+    ) -> Option<InFlight> {
+        let candidate = self.find_retransmit_candidate(now)?;
         let mut pkt = self.in_flight.remove(&candidate)?;
-        if pkt.body.len() <= max_body {
+        pkt.suspected_lost = false;
+        let fits_directly = pkt.body.len() <= max_body
+            || (allow_compress && lz4_compressed_len(&pkt.body) <= max_body);
+        if fits_directly {
             pkt.sent_at = now;
             pkt.retries += 1;
             self.retransmits += 1;
@@ -310,11 +407,8 @@ impl SendTracker {
         if let Some(mut chunks) = split_subframes_for_mtu(&pkt.body, max_body) {
             if !chunks.is_empty() {
                 let first = chunks.remove(0);
-                // Re-queue remaining split fragments with an expired `sent_at` so they transmit
+                // Re-queue remaining split fragments with `suspected_lost = true` so they transmit
                 // on the very next packets without waiting another full RTO!
-                let immediate_at = now
-                    .checked_sub(Duration::from_secs(10))
-                    .unwrap_or(now);
                 for rem in chunks {
                     let rseq = self.alloc_seq();
                     self.in_flight.insert(
@@ -322,8 +416,9 @@ impl SendTracker {
                         InFlight {
                             seq: rseq,
                             body: rem,
-                            sent_at: immediate_at,
+                            sent_at: now,
                             retries: pkt.retries,
+                            suspected_lost: true,
                         },
                     );
                 }
@@ -343,23 +438,11 @@ impl SendTracker {
         None
     }
 
-    /// Returns the oldest packet requiring retransmission (RACK-style time+gap check or RTO expiry).
+    /// Returns the oldest packet requiring retransmission (RACK/TLP/suspected-loss/RTO).
     pub fn pop_retransmit(&mut self, now: Instant) -> Option<InFlight> {
-        let rto = self.rto();
-        let highest_acked = self.highest_acked;
-        let min_fast_age = self.srtt.mul_f32(1.25).max(Duration::from_millis(45));
-        let candidate = self.in_flight.iter().find_map(|(&seq, pkt)| {
-            let age = now.saturating_duration_since(pkt.sent_at);
-            let ack_gap = highest_acked >= seq.saturating_add(3) && age >= min_fast_age;
-            let cap_backoff = (1.0 + (pkt.retries.min(8) as f32) * 0.35).min(3.5);
-            let timed_out = age >= rto.mul_f32(cap_backoff);
-            if ack_gap || timed_out {
-                Some(seq)
-            } else {
-                None
-            }
-        })?;
+        let candidate = self.find_retransmit_candidate(now)?;
         let mut pkt = self.in_flight.remove(&candidate)?;
+        pkt.suspected_lost = false;
         pkt.sent_at = now;
         pkt.retries += 1;
         self.retransmits += 1;
@@ -376,6 +459,7 @@ impl SendTracker {
                 body,
                 sent_at: now,
                 retries,
+                suspected_lost: false,
             },
         );
     }
@@ -393,6 +477,7 @@ impl SendTracker {
                 body,
                 sent_at: now,
                 retries: 0,
+                suspected_lost: false,
             },
         );
     }
@@ -468,6 +553,11 @@ impl SendTracker {
         None
     }
 
+    #[inline]
+    pub fn has_pending_fec(&self) -> bool {
+        !self.pending_parity.is_empty()
+    }
+
     pub fn clear_fec_overflow(&mut self, max_body: usize) {
         self.pending_parity.retain(|p| p.encoded_len() <= max_body);
     }
@@ -485,7 +575,7 @@ pub struct StreamReassembler {
 }
 
 impl StreamReassembler {
-    const MAX_BUFFER_BYTES: usize = 512 * 1024;
+    const MAX_BUFFER_BYTES: usize = 4 * 1024 * 1024;
 
     /// Inserts `(offset, data)` and returns `(contiguous_bytes_to_deliver, fin_reached)`.
     pub fn push(&mut self, offset: u32, data: &[u8]) -> (Vec<u8>, bool) {

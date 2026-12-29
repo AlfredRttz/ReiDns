@@ -15,6 +15,12 @@ fn flag_val(args: &[String], name: &str) -> Option<String> {
     args.windows(2).find_map(|w| (w[0] == name).then(|| w[1].clone()))
 }
 
+fn flag_vals(args: &[String], name: &str) -> Vec<String> {
+    args.windows(2)
+        .filter_map(|w| (w[0] == name).then(|| w[1].clone()))
+        .collect()
+}
+
 fn has_flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
@@ -30,7 +36,9 @@ fn print_help() {
              --carrier <auto|txt|null|svcb|https|cname|aaaa|a>\n\
              --enc <base36|base32>\n\
              --mode <speed|stealth>\n\
-             --pipeline <192>             Max concurrent DNS queries in flight (1-192)\n\
+             --profile <turbo|balanced|low>\n\
+             --pipeline <256>             Max concurrent DNS queries in flight (1-256)\n\
+             --edns <1400>                Advertised EDNS0 UDP payload size (512-4096)\n\
              --idle-poll-ms <450>         Idle long-poll keepalive interval\n\
              --iran-safe                  Conservative mode (QNAME=101, ANS=512, stealth)\n\
              --tcp-dns                    Use RFC 1035 TCP/53 framing\n\
@@ -49,15 +57,16 @@ fn print_help() {
 
 async fn cmd_run(args: &[String]) -> Result<(), String> {
     let uri = flag_val(args, "--uri").ok_or("missing --uri <reidns://...>")?;
-    let mut resolvers: Vec<String> = flag_val(args, "--resolver")
-        .or_else(|| flag_val(args, "--resolvers"))
-        .map(|s| {
+    let mut resolvers: Vec<String> = flag_vals(args, "--resolver")
+        .into_iter()
+        .chain(flag_vals(args, "--resolvers"))
+        .flat_map(|s| {
             s.split(',')
                 .map(|x| x.trim().to_string())
                 .filter(|x| !x.is_empty())
-                .collect()
+                .collect::<Vec<_>>()
         })
-        .unwrap_or_default();
+        .collect();
     let candidate_resolvers: Vec<String> = if let Some(path) = flag_val(args, "--resolvers-file") {
         let raw = fs::read_to_string(&path).map_err(|e| format!("read {path}: {e}"))?;
         raw.lines()
@@ -83,9 +92,13 @@ async fn cmd_run(args: &[String]) -> Result<(), String> {
         carrier: flag_val(args, "--carrier").unwrap_or_default(),
         encoding: flag_val(args, "--enc").unwrap_or_default(),
         mode: flag_val(args, "--mode").unwrap_or_default(),
+        traffic_profile: flag_val(args, "--profile").unwrap_or_else(|| "turbo".into()),
         pipeline: flag_val(args, "--pipeline")
             .and_then(|s| s.parse().ok())
-            .unwrap_or(192),
+            .unwrap_or(256),
+        edns_udp_size: flag_val(args, "--edns")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(1400),
         idle_poll_ms: flag_val(args, "--idle-poll-ms")
             .and_then(|s| s.parse().ok())
             .unwrap_or(450),

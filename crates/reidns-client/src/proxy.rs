@@ -13,7 +13,7 @@ async fn relay_stream(mut local: TcpStream, mut remote: StreamHandle, initial_do
         return;
     }
     let (mut lr, mut lw) = local.into_split();
-    let mut rbuf = vec![0u8; 65536];
+    let mut rbuf = vec![0u8; 131072];
     let mut closed_local_read = false;
     let mut closed_remote_read = false;
 

@@ -120,6 +120,7 @@ pub struct ProbeProgress {
     alive: AtomicUsize,
     verified: AtomicUsize,
     phase: Mutex<String>,
+    live_results: Mutex<Vec<ResolverProbeResult>>,
 }
 
 impl ProbeProgress {
@@ -129,6 +130,9 @@ impl ProbeProgress {
         self.done.store(0, Ordering::Relaxed);
         self.alive.store(0, Ordering::Relaxed);
         self.verified.store(0, Ordering::Relaxed);
+        if let Ok(mut g) = self.live_results.lock() {
+            g.clear();
+        }
         self.set_phase(phase);
     }
 
@@ -146,6 +150,34 @@ impl ProbeProgress {
         if verified {
             self.verified.fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    pub fn push_live_result(&self, res: ResolverProbeResult) {
+        if !res.reachable && !res.verified {
+            return;
+        }
+        if let Ok(mut g) = self.live_results.lock() {
+            if g.len() < 256 {
+                g.push(res);
+            }
+        }
+    }
+
+    pub fn live_results_snapshot(&self) -> Vec<ResolverProbeResult> {
+        let mut list = self
+            .live_results
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        list.sort_by_key(|r| {
+            (
+                !r.verified,
+                !r.reachable,
+                std::cmp::Reverse(r.working_carriers.len()),
+                if r.reachable { r.best_rtt_ms } else { u32::MAX },
+            )
+        });
+        list
     }
 
     pub fn finish(&self) {
@@ -242,10 +274,12 @@ pub async fn probe_single_carrier_protected(
         let _ = f(sock.as_raw_fd());
     }
 
-    let sizes: &[u16] = if edns_udp_size > 0 {
-        &[edns_udp_size, 0]
+    let sizes: Vec<u16> = if edns_udp_size > 1232 {
+        vec![edns_udp_size, 1232, 0]
+    } else if edns_udp_size > 0 {
+        vec![edns_udp_size, 0]
     } else {
-        &[0]
+        vec![0]
     };
     let mut last_err = String::from("timeout");
     for (si, &udp_sz) in sizes.iter().enumerate() {
@@ -264,7 +298,7 @@ pub async fn probe_single_carrier_protected(
 
         let deadline = tokio::time::Instant::now() + timeout;
         let mut buf = vec![0u8; 4096];
-        let mut retry_no_edns = false;
+        let mut retry_smaller = false;
         loop {
             let n = match tokio::time::timeout_at(deadline, sock.recv_from(&mut buf)).await {
                 Ok(Ok((n, _))) => n,
@@ -290,15 +324,17 @@ pub async fn probe_single_carrier_protected(
                     return Ok((rtt_ms, max_udp, flags, tag_ok));
                 }
                 Err(RespIssue::IdMismatch) => continue,
-                Err(RespIssue::Rcode(RCODE_FORMERR)) | Err(RespIssue::Truncated) if si == 0 && udp_sz > 0 => {
+                Err(RespIssue::Rcode(RCODE_FORMERR)) | Err(RespIssue::Truncated)
+                    if si + 1 < sizes.len() && udp_sz > 0 =>
+                {
                     last_err = "edns rejected".into();
-                    retry_no_edns = true;
+                    retry_smaller = true;
                     break;
                 }
                 Err(e) => return Err(e.to_string()),
             }
         }
-        if !retry_no_edns {
+        if !retry_smaller {
             break;
         }
     }
@@ -381,7 +417,7 @@ pub async fn verify_handshake_tcp_via(
         session_id: sid,
         client_ephem: cli_pub,
         client_nonce: cli_nonce,
-        max_down: 4096,
+        max_down: 12288,
         flags: FLAG_COMPRESS | FLAG_FEC | FLAG_EXT_WINDOW,
     };
     let qid = (OsRng.next_u32() as u16).max(1);
@@ -457,7 +493,7 @@ pub async fn verify_handshake_tcp_via(
             }
         }
     }
-    Ok((rtt_ms, ack.max_down.clamp(512, 4096)))
+    Ok((rtt_ms, ack.max_down.clamp(512, 12288)))
 }
 
 /// Probes the largest QNAME length (`253`, `180`, `140`) **in parallel** (1 RTT total!).
@@ -570,10 +606,15 @@ pub async fn verify_handshake_via(
         let _ = f(sock.as_raw_fd());
     }
 
-    // Try requested EDNS size first; if truncated / FORMERR / dropped, fall back to 512B then no-OPT (0).
-    let mut sizes: Vec<u16> = Vec::with_capacity(3);
-    if edns_udp_size > 512 {
-        sizes.push(edns_udp_size.min(1232));
+    // Try requested EDNS size first (up to 1452B Ethernet MTU); step down 1400 -> 1232 -> 512 -> 0 on truncation/FORMERR.
+    let mut sizes: Vec<u16> = Vec::with_capacity(4);
+    if edns_udp_size > 1232 {
+        sizes.push(edns_udp_size.min(1452));
+        sizes.push(1232);
+        sizes.push(512);
+        sizes.push(0);
+    } else if edns_udp_size > 512 {
+        sizes.push(edns_udp_size);
         sizes.push(512);
         sizes.push(0);
     } else if edns_udp_size > 0 {
@@ -1411,7 +1452,7 @@ pub async fn probe_resolvers_ex(
                         tag,
                         *c,
                         stealth,
-                        1232,
+                        1400,
                         timeout,
                         retries,
                         protect.as_ref(),
@@ -1482,7 +1523,7 @@ pub async fn probe_resolvers_ex(
                                     enc,
                                     carrier,
                                     stealth,
-                                    1232,
+                                    1400,
                                     timeout.max(Duration::from_millis(1800)),
                                     protect.as_ref(),
                                 )
@@ -1526,26 +1567,29 @@ pub async fn probe_resolvers_ex(
                     })
                 };
 
+                let item = ResolverProbeResult {
+                    resolver: addr.to_string(),
+                    reachable,
+                    server_tag_ok: any_tag_ok,
+                    verified,
+                    best_carrier: best.as_ref().map(|(c, _)| c.clone()),
+                    best_rtt_ms: best.as_ref().map(|(_, r)| *r).unwrap_or(0),
+                    max_udp_payload: max_udp,
+                    max_qname: if verified { max_qname } else { 0 },
+                    supports_compress,
+                    supports_fec,
+                    working_carriers,
+                    details,
+                    error,
+                };
+
                 if let Some(p) = &progress {
+                    p.push_live_result(item.clone());
                     p.mark_done(reachable, verified);
                 }
 
                 if let Ok(mut out) = results_shared.lock() {
-                    out.push(ResolverProbeResult {
-                        resolver: addr.to_string(),
-                        reachable,
-                        server_tag_ok: any_tag_ok,
-                        verified,
-                        best_carrier: best.as_ref().map(|(c, _)| c.clone()),
-                        best_rtt_ms: best.as_ref().map(|(_, r)| *r).unwrap_or(0),
-                        max_udp_payload: max_udp,
-                        max_qname: if verified { max_qname } else { 0 },
-                        supports_compress,
-                        supports_fec,
-                        working_carriers,
-                        details,
-                        error,
-                    });
+                    out.push(item);
                 }
             }
         }));
