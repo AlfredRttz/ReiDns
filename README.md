@@ -58,4 +58,4 @@ GitHub Actions automatically builds and publishes:
 > Tip: Set repository secrets `SIGNING_KEYSTORE_B64`, `SIGNING_KEYSTORE_PASSWORD`, `SIGNING_KEY_ALIAS`, and `SIGNING_KEY_PASSWORD` for persistent in-place APK updates.
 
 ## License
-MIT
+GPL-3.0
