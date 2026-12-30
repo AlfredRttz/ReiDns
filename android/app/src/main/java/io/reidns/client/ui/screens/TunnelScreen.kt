@@ -11,7 +11,6 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -59,6 +58,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
@@ -68,17 +68,16 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import io.reidns.client.R
 import io.reidns.client.model.AppSettings
 import io.reidns.client.model.SelfTestReport
 import io.reidns.client.model.ServerProfile
@@ -95,7 +94,11 @@ import io.reidns.client.ui.components.MetricCell
 import io.reidns.client.ui.components.SegmentedModeSwitch
 import io.reidns.client.ui.components.SignalBadge
 import io.reidns.client.ui.components.StatusDot
+import io.reidns.client.ui.theme.LocalIsRtl
+import io.reidns.client.ui.theme.LocalUiFont
+import io.reidns.client.ui.theme.LocalUiMonoFont
 import io.reidns.client.ui.theme.SignalColors
+import io.reidns.client.ui.theme.mirrorInRtl
 import io.reidns.client.update.UpdateUiState
 import kotlinx.coroutines.delay
 
@@ -129,6 +132,10 @@ fun TunnelScreen(
 ) {
     val ctx = LocalContext.current
     val haptic = LocalHapticFeedback.current
+    val isRtl = LocalIsRtl.current
+    val uiFont = LocalUiFont.current
+    val uiMono = LocalUiMonoFont.current
+
     var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
     LaunchedEffect(telemetry.isConnected) {
         while (telemetry.isConnected) {
@@ -180,39 +187,30 @@ fun TunnelScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Branded Header Bar with ReiDns Logo
+        // Minimal Header Bar (logo icon removed as requested)
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Image(
-                    painter = painterResource(R.drawable.reidns_logo_mark),
-                    contentDescription = "ReiDns",
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(Color.Black)
-                        .border(1.dp, SignalColors.Coffee.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
-                )
                 Text(
                     text = "ReiDns",
                     color = SignalColors.TextPrimary,
-                    fontSize = 23.sp,
+                    fontSize = 24.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.5).sp
+                    letterSpacing = if (isRtl) 0.sp else (-0.5).sp
                 )
                 SignalBadge(text = stateLabel, accent = accentColor)
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (telemetry.isConnected || telemetry.isBusy) {
                     IconButton(onClick = onReconnect) {
-                        Icon(Icons.Rounded.Refresh, contentDescription = "Reconnect", tint = SignalColors.TextSecondary)
+                        Icon(Icons.Rounded.Refresh, contentDescription = strings.reconnect, tint = SignalColors.TextSecondary)
                     }
                 }
                 IconButton(onClick = onOpenSettings) {
-                    Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = SignalColors.TextSecondary)
+                    Icon(Icons.Rounded.Settings, contentDescription = strings.settings, tint = SignalColors.TextSecondary)
                 }
             }
         }
@@ -249,13 +247,14 @@ fun TunnelScreen(
                                 text = "${strings.updateAvailable} · v${availUpdate.versionName}",
                                 color = SignalColors.TextPrimary,
                                 fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                fontFamily = uiFont
                             )
                             Text(
-                                text = "${availUpdate.tagName} · Direct signed APK update",
+                                text = "${availUpdate.tagName} · ${strings.directGithubOta}",
                                 color = SignalColors.Amber,
                                 fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace
+                                fontFamily = uiMono
                             )
                         }
                     }
@@ -268,7 +267,7 @@ fun TunnelScreen(
                                 contentColor = SignalColors.TextPrimary
                             )
                         ) {
-                            Text(strings.updateNow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            Text(strings.updateNow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = uiFont)
                         }
                         IconButton(
                             onClick = onDismissUpdateBanner,
@@ -276,7 +275,7 @@ fun TunnelScreen(
                         ) {
                             Icon(
                                 Icons.Rounded.Close,
-                                contentDescription = "Dismiss",
+                                contentDescription = strings.close,
                                 tint = SignalColors.TextSecondary,
                                 modifier = Modifier.size(15.dp)
                             )
@@ -303,28 +302,30 @@ fun TunnelScreen(
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = profile?.name ?: "No server profile",
+                        text = profile?.name ?: strings.noServerProfile,
                         color = SignalColors.TextPrimary,
                         fontWeight = FontWeight.SemiBold,
                         fontSize = 14.sp,
+                        fontFamily = uiFont,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = profile?.domains?.joinToString(", ") ?: "Tap to import a reidns:// URI or QR",
+                        text = profile?.domains?.joinToString(", ") ?: strings.tapToImportProfile,
                         color = SignalColors.TextSecondary,
                         fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
+                        fontFamily = if (profile != null) FontFamily.Monospace else uiFont,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
                 }
                 if (profile != null) {
+                    Spacer(Modifier.width(8.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                         if (profile.hasPsk) {
                             SignalBadge(text = "PQ-PSK", accent = SignalColors.Amber)
                         }
-                        SignalBadge(text = settings.trafficProfile.label.uppercase(), accent = SignalColors.Coffee)
+                        SignalBadge(text = strings.trafficProfileLabel(settings.trafficProfile), accent = SignalColors.Coffee)
                         SignalBadge(
                             text = if (settings.carrierOverride.isBlank() || settings.carrierOverride == "auto") "AUTO" else settings.carrierOverride.uppercase(),
                             accent = SignalColors.Ice
@@ -365,7 +366,7 @@ fun TunnelScreen(
                     TextButton(onClick = onOpenLogs) {
                         Icon(Icons.Rounded.Terminal, contentDescription = null, tint = SignalColors.Coral, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Logs", color = SignalColors.Coral, fontSize = 11.sp)
+                        Text(strings.logsBtn, color = SignalColors.Coral, fontSize = 11.sp, fontFamily = uiFont)
                     }
                 }
             }
@@ -377,7 +378,7 @@ fun TunnelScreen(
             borderColor = if (telemetry.isConnected) SignalColors.Coffee.copy(alpha = 0.55f) else SignalColors.Border
         ) {
             SegmentedModeSwitch(
-                options = listOf("vpn" to "VPN TUN", "proxy" to "LOCAL PROXY"),
+                options = listOf("vpn" to strings.modeVpnTun, "proxy" to strings.modeLocalProxy),
                 selectedId = settings.tunnelMode.id,
                 onSelect = { id ->
                     val mode = if (id == "proxy") TunnelMode.PROXY else TunnelMode.VPN
@@ -420,7 +421,7 @@ fun TunnelScreen(
                         Column(horizontalAlignment = Alignment.CenterHorizontally) {
                             Icon(
                                 imageVector = Icons.Rounded.PowerSettingsNew,
-                                contentDescription = "Connect toggle",
+                                contentDescription = strings.connect,
                                 tint = if (telemetry.isConnected) SignalColors.Coffee else SignalColors.TextPrimary,
                                 modifier = Modifier.size(42.dp)
                             )
@@ -432,10 +433,10 @@ fun TunnelScreen(
                                     else -> strings.connect
                                 },
                                 color = if (telemetry.isConnected) SignalColors.Coffee else SignalColors.TextSecondary,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
+                                fontSize = if (isRtl) 12.sp else 11.sp,
+                                fontFamily = uiMono,
                                 fontWeight = FontWeight.SemiBold,
-                                letterSpacing = 1.sp
+                                letterSpacing = if (isRtl) 0.sp else 1.sp
                             )
                         }
                     }
@@ -461,10 +462,10 @@ fun TunnelScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = telemetry.connectStage.uppercase(),
+                        text = strings.stageLabel(telemetry.connectStage),
                         color = accentColor,
                         fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = uiMono
                     )
                     Text(
                         text = "${telemetry.connectProgress}%",
@@ -489,53 +490,55 @@ fun TunnelScreen(
                         val pingPart = if (telemetry.serverPingMs > 0) " · ${telemetry.serverPingMs}ms" else ""
                         "$uptime$pingPart · ${telemetry.activeResolver.ifBlank { resolvers.firstOrNull().orEmpty() }}"
                     } else if (telemetry.isBusy) {
-                        "${stateLabel} · $candidateCount candidate(s)…"
+                        "$stateLabel · $candidateCount ${strings.candidatesLabel}…"
                     } else {
-                        "$candidateCount IPs ($candidateSourceName) · Multi-AIMD"
+                        "$candidateCount ${strings.candidatesLabel} ($candidateSourceName) · ${strings.multiAimdLabel}"
                     },
                     color = SignalColors.TextSecondary,
                     fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = uiMono,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
             }
             if (telemetry.isConnected) {
                 Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    if (telemetry.cryptoSuite.isNotBlank()) {
-                        val cLabel = when (telemetry.cryptoSuite) {
-                            "v2-pq-psk" -> "V2·PQ-PSK"
-                            "v2-ratchet" -> "V2·RATCHET"
-                            else -> "V1"
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (telemetry.cryptoSuite.isNotBlank()) {
+                            val cLabel = when (telemetry.cryptoSuite) {
+                                "v2-pq-psk" -> "V2·PQ-PSK"
+                                "v2-ratchet" -> "V2·RATCHET"
+                                else -> "V1"
+                            }
+                            val epSuffix = if (telemetry.rekeyEpochs > 0) " E${telemetry.rekeyEpochs}" else ""
+                            SignalBadge("$cLabel$epSuffix", if (telemetry.cryptoSuite == "v2-pq-psk") SignalColors.Amber else SignalColors.Coffee)
                         }
-                        val epSuffix = if (telemetry.rekeyEpochs > 0) " E${telemetry.rekeyEpochs}" else ""
-                        SignalBadge("$cLabel$epSuffix", if (telemetry.cryptoSuite == "v2-pq-psk") SignalColors.Amber else SignalColors.Coffee)
-                    }
-                    if (telemetry.activeCarrier.isNotBlank()) {
-                        SignalBadge(telemetry.activeCarrier.uppercase(), SignalColors.Ice)
-                    }
-                    SignalBadge("Q${telemetry.qnameCap}/${telemetry.effectiveMaxDown}B", SignalColors.Coffee)
-                    if (telemetry.extWindow) {
-                        SignalBadge("EXT-256", SignalColors.Coffee)
-                    }
-                    if (telemetry.transport.equals("TCP", ignoreCase = true)) {
-                        SignalBadge("TCP/53", SignalColors.Amber)
-                    }
-                    if (settings.iranSafe) {
-                        SignalBadge("IRAN-SAFE", SignalColors.Amber)
-                    }
-                    if (telemetry.standbyResolvers > 0) {
-                        SignalBadge("+${telemetry.standbyResolvers} BAK", SignalColors.TextMuted)
-                    }
-                    if (telemetry.timeoutStreak > 0) {
-                        SignalBadge("STRIKE ${telemetry.timeoutStreak}/4", SignalColors.Coral)
+                        if (telemetry.activeCarrier.isNotBlank()) {
+                            SignalBadge(telemetry.activeCarrier.uppercase(), SignalColors.Ice)
+                        }
+                        SignalBadge("Q${telemetry.qnameCap}/${telemetry.effectiveMaxDown}B", SignalColors.Coffee)
+                        if (telemetry.extWindow) {
+                            SignalBadge("EXT-256", SignalColors.Coffee)
+                        }
+                        if (telemetry.transport.equals("TCP", ignoreCase = true)) {
+                            SignalBadge("TCP/53", SignalColors.Amber)
+                        }
+                        if (settings.iranSafe) {
+                            SignalBadge("IRAN-SAFE", SignalColors.Amber)
+                        }
+                        if (telemetry.standbyResolvers > 0) {
+                            SignalBadge("+${telemetry.standbyResolvers} BAK", SignalColors.TextMuted)
+                        }
+                        if (telemetry.timeoutStreak > 0) {
+                            SignalBadge("STRIKE ${telemetry.timeoutStreak}/4", SignalColors.Coral)
+                        }
                     }
                 }
             }
@@ -557,18 +560,18 @@ fun TunnelScreen(
                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         Icon(Icons.Rounded.Lock, contentDescription = null, tint = SignalColors.Coffee, modifier = Modifier.size(15.dp))
                         Text(
-                            text = "LIVE POOL",
+                            text = strings.livePool,
                             color = SignalColors.TextMuted,
                             fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            letterSpacing = 0.7.sp
+                            fontFamily = uiMono,
+                            letterSpacing = if (isRtl) 0.sp else 0.7.sp
                         )
                     }
                     Text(
-                        text = "${orderedPool.size} node(s) · Multi-AIMD parallel",
+                        text = if (isRtl) "${orderedPool.size} نود · Multi-AIMD" else "${orderedPool.size} node(s) · Multi-AIMD parallel",
                         color = SignalColors.TextMuted,
                         fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = uiMono
                     )
                 }
                 Spacer(Modifier.height(8.dp))
@@ -605,7 +608,7 @@ fun TunnelScreen(
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         if (entry.verified && !entry.locked) {
-                                            SignalBadge("LIVE", SignalColors.Ice)
+                                            SignalBadge(strings.liveBadge, SignalColors.Ice)
                                         }
                                     }
                                     val pacerTxt = if (entry.pacerMs > 0) " · pacer ${entry.pacerMs}ms" else ""
@@ -620,19 +623,19 @@ fun TunnelScreen(
                                     )
                                 }
                                 if (entry.locked) {
-                                    SignalBadge("PRIMARY", SignalColors.Coffee)
+                                    SignalBadge(strings.primary, SignalColors.Coffee)
                                 } else {
                                     OutlinedButton(
                                         onClick = {
                                             onPinResolver(entry.addr)
-                                            Toast.makeText(ctx, "Prioritizing ${entry.addr}", Toast.LENGTH_SHORT).show()
+                                            Toast.makeText(ctx, entry.addr, Toast.LENGTH_SHORT).show()
                                         },
                                         shape = RoundedCornerShape(8.dp),
                                         border = BorderStroke(1.dp, SignalColors.Coffee.copy(alpha = 0.55f))
                                     ) {
                                         Icon(Icons.Rounded.Lock, contentDescription = null, tint = SignalColors.Coffee, modifier = Modifier.size(13.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("Prefer", color = SignalColors.Coffee, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                        Text(strings.prefer, color = SignalColors.Coffee, fontSize = 10.sp, fontWeight = FontWeight.SemiBold, fontFamily = uiFont)
                                     }
                                 }
                             }
@@ -652,11 +655,11 @@ fun TunnelScreen(
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Rounded.HealthAndSafety, contentDescription = null, tint = SignalColors.Coffee, modifier = Modifier.size(18.dp))
                     Text(
-                        text = "TUNNEL HEALTH",
+                        text = strings.tunnelHealth,
                         color = SignalColors.TextMuted,
                         fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        letterSpacing = 0.7.sp
+                        fontFamily = uiMono,
+                        letterSpacing = if (isRtl) 0.sp else 0.7.sp
                     )
                 }
                 OutlinedButton(
@@ -668,9 +671,9 @@ fun TunnelScreen(
                     if (testingHealth) {
                         CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = SignalColors.Coffee)
                         Spacer(Modifier.width(6.dp))
-                        Text("Testing…", color = SignalColors.Coffee, fontSize = 11.sp)
+                        Text(strings.testing, color = SignalColors.Coffee, fontSize = 11.sp, fontFamily = uiFont)
                     } else {
-                        Text("Run Check", color = if (telemetry.isConnected) SignalColors.Coffee else SignalColors.TextMuted, fontSize = 11.sp)
+                        Text(strings.runCheck, color = if (telemetry.isConnected) SignalColors.Coffee else SignalColors.TextMuted, fontSize = 11.sp, fontFamily = uiFont)
                     }
                 }
             }
@@ -693,9 +696,10 @@ fun TunnelScreen(
             } else if (!telemetry.isConnected) {
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    "Connect to test real DNS resolution and HTTP traffic through the encrypted tunnel.",
+                    strings.healthHint,
                     color = SignalColors.TextMuted,
-                    fontSize = 11.sp
+                    fontSize = 11.sp,
+                    fontFamily = uiFont
                 )
             }
         }
@@ -709,10 +713,10 @@ fun TunnelScreen(
             ) {
                 Column {
                     Text(
-                        text = "DOWN ↓",
+                        text = strings.downLabel,
                         color = SignalColors.Coffee,
                         fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = uiMono
                     )
                     Text(
                         text = formatRate(telemetry.rxBps),
@@ -730,10 +734,10 @@ fun TunnelScreen(
                 }
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = "UP ↑",
+                        text = strings.upLabel,
                         color = SignalColors.Amber,
                         fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = uiMono
                     )
                     Text(
                         text = formatRate(telemetry.txBps),
@@ -757,7 +761,7 @@ fun TunnelScreen(
         // Telemetry Bento Grid
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MetricCell(
-                label = "RTT / RTO",
+                label = strings.rttRtoLabel,
                 value = if (telemetry.rttMs > 0) "${telemetry.rttMs}/${telemetry.rtoMs}ms" else "—",
                 accent = when {
                     telemetry.rttMs in 1..200 -> SignalColors.Coffee
@@ -768,7 +772,7 @@ fun TunnelScreen(
                 modifier = Modifier.weight(1f)
             )
             MetricCell(
-                label = "Carrier / Pipe",
+                label = strings.carrierPipeLabel,
                 value = if (telemetry.activeCarrier.isNotBlank()) "${telemetry.activeCarrier} · ${telemetry.transport} · ${telemetry.activePipeline.coerceAtLeast(settings.pipeline)}" else "—",
                 accent = SignalColors.Ice,
                 modifier = Modifier.weight(1f)
@@ -776,26 +780,26 @@ fun TunnelScreen(
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MetricCell(
-                label = "Loss / OK",
+                label = strings.lossOkLabel,
                 value = String.format("%.1f%% · %d%%", telemetry.lossPct, telemetry.okRatioPct),
                 accent = if (telemetry.lossPct > 10.0) SignalColors.Amber else SignalColors.TextPrimary,
                 modifier = Modifier.weight(1f)
             )
             MetricCell(
-                label = "Streams",
+                label = strings.streamsLabel,
                 value = "${telemetry.activeStreams}/${telemetry.totalStreams}",
                 modifier = Modifier.weight(1f)
             )
         }
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             MetricCell(
-                label = "RT / FEC",
+                label = strings.rtFecLabel,
                 value = "${telemetry.retransmits} / ${telemetry.fecRecovered}",
                 accent = if (telemetry.fecRecovered > 0) SignalColors.Coffee else SignalColors.TextPrimary,
                 modifier = Modifier.weight(1f)
             )
             MetricCell(
-                label = "DNS Err / TC",
+                label = strings.dnsErrTcLabel,
                 value = "${telemetry.dnsErrors} / ${telemetry.truncatedReplies}",
                 accent = if (telemetry.dnsErrors > 0 || telemetry.truncatedReplies > 0) SignalColors.Coral else SignalColors.TextPrimary,
                 modifier = Modifier.weight(1f)
@@ -806,11 +810,11 @@ fun TunnelScreen(
         if (settings.tunnelMode == TunnelMode.PROXY || telemetry.isConnected) {
             BentoCard(modifier = Modifier.fillMaxWidth()) {
                 Text(
-                    text = "LOCAL ENDPOINTS",
+                    text = strings.localEndpoints,
                     color = SignalColors.TextMuted,
                     fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    letterSpacing = 0.6.sp
+                    fontFamily = uiMono,
+                    letterSpacing = if (isRtl) 0.sp else 0.6.sp
                 )
                 Spacer(Modifier.height(8.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -864,21 +868,27 @@ fun TunnelScreen(
                             strings.splitTunneling,
                             color = SignalColors.TextPrimary,
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold
+                            fontWeight = FontWeight.SemiBold,
+                            fontFamily = uiFont
                         )
                         Text(
                             text = when (settings.splitMode) {
-                                SplitMode.ALL -> "All Apps · Tap to bypass or select apps"
-                                SplitMode.BYPASS -> "Bypass Selected · ${settings.splitApps.size} app(s)"
-                                SplitMode.ONLY -> "Only Selected · ${settings.splitApps.size} app(s)"
+                                SplitMode.ALL -> strings.splitAllHint
+                                SplitMode.BYPASS -> if (isRtl) "${strings.splitModeLabel(SplitMode.BYPASS)} · ${settings.splitApps.size} برنامه" else "${strings.splitModeLabel(SplitMode.BYPASS)} · ${settings.splitApps.size} app(s)"
+                                SplitMode.ONLY -> if (isRtl) "${strings.splitModeLabel(SplitMode.ONLY)} · ${settings.splitApps.size} برنامه" else "${strings.splitModeLabel(SplitMode.ONLY)} · ${settings.splitApps.size} app(s)"
                             },
                             color = SignalColors.TextSecondary,
                             fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace
+                            fontFamily = uiMono
                         )
                     }
                 }
-                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = SignalColors.TextSecondary)
+                Icon(
+                    Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = SignalColors.TextSecondary,
+                    modifier = Modifier.mirrorInRtl(isRtl)
+                )
             }
         }
 
@@ -892,7 +902,7 @@ fun TunnelScreen(
             ) {
                 Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Coffee)
                 Spacer(Modifier.width(5.dp))
-                Text("Import .txt", color = SignalColors.Coffee, fontSize = 12.sp)
+                Text(strings.importTxt, color = SignalColors.Coffee, fontSize = 12.sp, fontFamily = uiFont)
             }
             OutlinedButton(
                 onClick = onOpenResolvers,
@@ -902,7 +912,7 @@ fun TunnelScreen(
             ) {
                 Icon(Icons.Rounded.Radar, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Ice)
                 Spacer(Modifier.width(5.dp))
-                Text("Pool ($candidateCount)", color = SignalColors.TextPrimary, fontSize = 12.sp)
+                Text("${strings.poolBtn} ($candidateCount)", color = SignalColors.TextPrimary, fontSize = 12.sp, fontFamily = uiFont)
             }
             OutlinedButton(
                 onClick = {

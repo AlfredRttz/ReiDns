@@ -75,6 +75,9 @@ import io.reidns.client.model.SubscriptionItem
 import io.reidns.client.ui.UiStrings
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.components.SignalBadge
+import io.reidns.client.ui.theme.LocalIsRtl
+import io.reidns.client.ui.theme.LocalUiFont
+import io.reidns.client.ui.theme.LocalUiMonoFont
 import io.reidns.client.ui.theme.SignalColors
 import io.reidns.client.util.QrUtils
 import java.text.SimpleDateFormat
@@ -102,6 +105,9 @@ fun ProfilesScreen(
     onDelete: (String) -> Unit
 ) {
     val ctx = LocalContext.current
+    val isRtl = LocalIsRtl.current
+    val uiFont = LocalUiFont.current
+    val uiMono = LocalUiMonoFont.current
     var showImportDialog by remember { mutableStateOf(false) }
     var showSubDialog by remember { mutableStateOf(false) }
     var editingProfile by remember { mutableStateOf<ServerProfile?>(null) }
@@ -142,7 +148,7 @@ fun ProfilesScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(strings.profilesTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
+            Text(strings.profilesTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, fontFamily = uiFont, color = SignalColors.TextPrimary)
             Button(
                 onClick = {
                     editingProfile = null
@@ -153,7 +159,7 @@ fun ProfilesScreen(
             ) {
                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("New", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(strings.newBtn, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = uiFont)
             }
         }
 
@@ -173,7 +179,7 @@ fun ProfilesScreen(
             ) {
                 Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(15.dp), tint = SignalColors.Coffee)
                 Spacer(Modifier.width(4.dp))
-                Text("Import URI", color = SignalColors.Coffee, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(strings.importUriBtn, color = SignalColors.Coffee, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = uiFont)
             }
             OutlinedButton(
                 onClick = { qrImagePicker.launch("image/*") },
@@ -182,7 +188,7 @@ fun ProfilesScreen(
             ) {
                 Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(15.dp), tint = SignalColors.Ice)
                 Spacer(Modifier.width(4.dp))
-                Text("QR Photo", fontSize = 12.sp)
+                Text(strings.qrPhotoBtn, fontSize = 12.sp, fontFamily = uiFont)
             }
             OutlinedButton(
                 onClick = { showSubDialog = true },
@@ -191,7 +197,7 @@ fun ProfilesScreen(
             ) {
                 Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(15.dp), tint = SignalColors.Ice)
                 Spacer(Modifier.width(4.dp))
-                Text("Subscription", fontSize = 12.sp)
+                Text(strings.subscriptionBtn, fontSize = 12.sp, fontFamily = uiFont)
             }
         }
 
@@ -200,7 +206,7 @@ fun ProfilesScreen(
             OutlinedTextField(
                 value = query,
                 onValueChange = { query = it },
-                placeholder = { Text("Filter profiles…") },
+                placeholder = { Text(strings.filterProfilesHint, fontFamily = uiFont) },
                 leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
                 singleLine = true,
                 modifier = Modifier.fillMaxWidth()
@@ -224,12 +230,12 @@ fun ProfilesScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Resolver List (.txt)", color = SignalColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(strings.resolverListTitle, color = SignalColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp, fontFamily = uiFont)
                             Text(
-                                "$candidateSourceName · $candidateCount IPs (auto-scanned on Connect)",
+                                "$candidateSourceName · $candidateCount ${strings.candidatesLabel} (${strings.resolverListDesc})",
                                 color = SignalColors.TextSecondary,
                                 fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
+                                fontFamily = uiMono
                             )
                         }
                         Icon(Icons.Rounded.FolderOpen, contentDescription = "Import .txt", tint = SignalColors.Coffee, modifier = Modifier.size(20.dp))
@@ -241,11 +247,11 @@ fun ProfilesScreen(
             if (subscriptions.isNotEmpty()) {
                 item(key = "subs_header") {
                     Text(
-                        text = "SUBSCRIPTIONS (${subscriptions.size})",
+                        text = "${strings.subscriptionsHeader} (${subscriptions.size})",
                         color = SignalColors.TextMuted,
                         fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        letterSpacing = 0.7.sp
+                        fontFamily = uiMono,
+                        letterSpacing = if (isRtl) 0.sp else 0.7.sp
                     )
                 }
                 items(subscriptions, key = { "sub_${it.id}" }) { sub ->
@@ -318,12 +324,13 @@ fun ProfilesScreen(
             if (profiles.isEmpty()) {
                 item(key = "empty_profiles") {
                     BentoCard(modifier = Modifier.fillMaxWidth()) {
-                        Text("No ReiDns profiles yet", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SignalColors.TextPrimary)
+                        Text(strings.noProfilesTitle, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, fontFamily = uiFont, color = SignalColors.TextPrimary)
                         Spacer(Modifier.height(6.dp))
                         Text(
-                            "Deploy reidns-server on your VPS, copy the generated reidns:// URI (or QR code), and import it above.",
+                            strings.noProfilesDesc,
                             color = SignalColors.TextSecondary,
-                            fontSize = 13.sp
+                            fontSize = 13.sp,
+                            fontFamily = uiFont
                         )
                     }
                 }
@@ -476,11 +483,11 @@ fun ProfilesScreen(
                 Button(onClick = { copyText(ctx, "ReiDns URI", target.uri) }) {
                     Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("Copy URI")
+                    Text(strings.copyUriBtn, fontFamily = uiFont)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { qrProfile = null }) { Text("Close") }
+                TextButton(onClick = { qrProfile = null }) { Text(strings.close, fontFamily = uiFont) }
             }
         )
     }
@@ -490,8 +497,8 @@ fun ProfilesScreen(
         AlertDialog(
             onDismissRequest = { deleteCandidate = null },
             containerColor = SignalColors.Card,
-            title = { Text("Delete profile?") },
-            text = { Text("Remove \"${target.name}\" (${target.domains.joinToString(", ")})?") },
+            title = { Text(strings.deleteProfileTitle, fontFamily = uiFont) },
+            text = { Text("${target.name} (${target.domains.joinToString(", ")})", fontFamily = uiFont) },
             confirmButton = {
                 Button(
                     onClick = {
@@ -499,10 +506,10 @@ fun ProfilesScreen(
                         deleteCandidate = null
                     },
                     colors = ButtonDefaults.buttonColors(containerColor = SignalColors.Coral, contentColor = SignalColors.Void)
-                ) { Text("Delete") }
+                ) { Text(strings.delete, fontFamily = uiFont) }
             },
             dismissButton = {
-                TextButton(onClick = { deleteCandidate = null }) { Text("Cancel") }
+                TextButton(onClick = { deleteCandidate = null }) { Text(strings.cancel, fontFamily = uiFont) }
             }
         )
     }
@@ -514,13 +521,13 @@ fun ProfilesScreen(
         AlertDialog(
             onDismissRequest = { showImportDialog = false },
             containerColor = SignalColors.Card,
-            title = { Text("Import reidns:// URI") },
+            title = { Text(strings.importUriTitle, fontFamily = uiFont) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = nameText,
                         onValueChange = { nameText = it },
-                        label = { Text("Label (optional)") },
+                        label = { Text(strings.labelOptional, fontFamily = uiFont) },
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -545,7 +552,7 @@ fun ProfilesScreen(
                     }) {
                         Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Paste from clipboard")
+                        Text(strings.pasteClipboard, fontFamily = uiFont)
                     }
                 }
             },
@@ -554,13 +561,13 @@ fun ProfilesScreen(
                     onImportUri(uriText, nameText)
                         .onSuccess {
                             showImportDialog = false
-                            Toast.makeText(ctx, "Imported ${it.name}", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(ctx, it.name, Toast.LENGTH_SHORT).show()
                         }
                         .onFailure { errText = it.message ?: "Invalid URI" }
-                }) { Text("Import") }
+                }) { Text(strings.importBtn, fontFamily = uiFont) }
             },
             dismissButton = {
-                TextButton(onClick = { showImportDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showImportDialog = false }) { Text(strings.cancel, fontFamily = uiFont) }
             }
         )
     }
@@ -573,18 +580,19 @@ fun ProfilesScreen(
         AlertDialog(
             onDismissRequest = { if (!loading) showSubDialog = false },
             containerColor = SignalColors.Card,
-            title = { Text("Add HTTPS Subscription") },
+            title = { Text(strings.addSubTitle, fontFamily = uiFont) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Saved locally with 1-tap refresh. Supports plain text or base64 lists of reidns:// URIs.",
+                        strings.addSubDesc,
                         color = SignalColors.TextSecondary,
-                        fontSize = 12.sp
+                        fontSize = 12.sp,
+                        fontFamily = uiFont
                     )
                     OutlinedTextField(
                         value = subName,
                         onValueChange = { subName = it },
-                        label = { Text("Name (optional)") },
+                        label = { Text(strings.nameOptional, fontFamily = uiFont) },
                         singleLine = true,
                         enabled = !loading,
                         modifier = Modifier.fillMaxWidth()
@@ -604,7 +612,7 @@ fun ProfilesScreen(
                     if (loading) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp, color = SignalColors.Coffee)
-                            Text("Fetching subscription…", color = SignalColors.TextSecondary, fontSize = 12.sp)
+                            Text(strings.fetchingSub, color = SignalColors.TextSecondary, fontSize = 12.sp, fontFamily = uiFont)
                         }
                     } else {
                         TextButton(onClick = {
@@ -617,7 +625,7 @@ fun ProfilesScreen(
                         }) {
                             Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("Paste from clipboard")
+                            Text(strings.pasteClipboard, fontFamily = uiFont)
                         }
                     }
                 }
@@ -632,16 +640,16 @@ fun ProfilesScreen(
                             loading = false
                             res.onSuccess { cnt ->
                                 showSubDialog = false
-                                Toast.makeText(ctx, "Saved subscription ($cnt profile(s))", Toast.LENGTH_LONG).show()
+                                Toast.makeText(ctx, "($cnt)", Toast.LENGTH_SHORT).show()
                             }.onFailure { e ->
                                 errText = e.message ?: "Subscription fetch failed"
                             }
                         }
                     }
-                ) { Text("Save & Fetch") }
+                ) { Text(strings.saveAndFetch, fontFamily = uiFont) }
             },
             dismissButton = {
-                TextButton(enabled = !loading, onClick = { showSubDialog = false }) { Text("Cancel") }
+                TextButton(enabled = !loading, onClick = { showSubDialog = false }) { Text(strings.cancel, fontFamily = uiFont) }
             }
         )
     }
@@ -660,20 +668,20 @@ fun ProfilesScreen(
         AlertDialog(
             onDismissRequest = { showManualDialog = false },
             containerColor = SignalColors.Card,
-            title = { Text(if (existing == null) "New Profile" else "Edit Profile") },
+            title = { Text(if (existing == null) strings.newProfileTitle else strings.editProfileTitle, fontFamily = uiFont) },
             text = {
                 Column(
                     modifier = Modifier.verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = domains, onValueChange = { domains = it; errText = null }, label = { Text("Domain(s), comma-separated") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = pubkey, onValueChange = { pubkey = it; errText = null }, label = { Text("Server Ed25519 Pubkey (base64url)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = psk, onValueChange = { psk = it; errText = null }, label = { Text("Optional PQ-PSK (32B base64url)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text(strings.nameLabel, fontFamily = uiFont) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = domains, onValueChange = { domains = it; errText = null }, label = { Text(strings.domainsLabel, fontFamily = uiFont) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = pubkey, onValueChange = { pubkey = it; errText = null }, label = { Text(strings.pubkeyLabel, fontFamily = uiFont) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = psk, onValueChange = { psk = it; errText = null }, label = { Text(strings.pskOptionalLabel, fontFamily = uiFont) }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     if (errText != null) {
                         Text(errText!!, color = SignalColors.Coral, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     }
-                    Text("Carrier is negotiated automatically per resolver (AUTO).", fontSize = 11.sp, color = SignalColors.TextMuted)
+                    Text(strings.carrierAutoHint, fontSize = 11.sp, fontFamily = uiFont, color = SignalColors.TextMuted)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         listOf("base36", "base32").forEach { e ->
                             FilterChip(selected = encoding == e, onClick = { encoding = e }, label = { Text(e.uppercase(), fontSize = 10.sp) })
@@ -689,10 +697,10 @@ fun ProfilesScreen(
                     onSaveManual(existing?.id, name, pubkey, domains, carrier, encoding, mode, psk)
                         .onSuccess { showManualDialog = false }
                         .onFailure { errText = it.message ?: "Error" }
-                }) { Text("Save") }
+                }) { Text(strings.save, fontFamily = uiFont) }
             },
             dismissButton = {
-                TextButton(onClick = { showManualDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showManualDialog = false }) { Text(strings.cancel, fontFamily = uiFont) }
             }
         )
     }

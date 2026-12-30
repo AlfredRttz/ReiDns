@@ -74,6 +74,8 @@ import io.reidns.client.model.REGIONAL_IRAN_RESOLVERS
 import io.reidns.client.ui.UiStrings
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.components.SignalBadge
+import io.reidns.client.ui.theme.LocalUiFont
+import io.reidns.client.ui.theme.LocalUiMonoFont
 import io.reidns.client.ui.theme.SignalColors
 
 private enum class ResultFilter(val label: String) {
@@ -107,6 +109,8 @@ fun ResolversScreen(
     onCancelProbe: () -> Unit
 ) {
     val ctx = LocalContext.current
+    val uiFont = LocalUiFont.current
+    val uiMono = LocalUiMonoFont.current
     var showAddDialog by remember { mutableStateOf(false) }
     var sortByCarriers by remember { mutableStateOf(false) }
     var resultFilter by remember { mutableStateOf(ResultFilter.ALL) }
@@ -167,12 +171,12 @@ fun ResolversScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(strings.resolverLabTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
+                Text(strings.resolverLabTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, fontFamily = uiFont, color = SignalColors.TextPrimary)
                 Text(
-                    text = "$candidateSourceName · ${candidateResolvers.size} IPs",
+                    text = "$candidateSourceName · ${candidateResolvers.size} ${strings.candidatesLabel}",
                     color = SignalColors.TextSecondary,
                     fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = uiMono,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
@@ -191,7 +195,7 @@ fun ResolversScreen(
                     modifier = Modifier.size(16.dp)
                 )
                 Spacer(Modifier.width(4.dp))
-                Text(if (probing) "Stop" else "Scan", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(if (probing) strings.stopBtn else strings.scanBtn, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = uiFont)
             }
         }
 
@@ -211,7 +215,7 @@ fun ResolversScreen(
             ) {
                 Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Coffee)
                 Spacer(Modifier.width(5.dp))
-                Text("Import File", color = SignalColors.Coffee, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                Text(strings.importFileBtn, color = SignalColors.Coffee, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = uiFont)
             }
             OutlinedButton(
                 onClick = { showAddDialog = true },
@@ -220,7 +224,7 @@ fun ResolversScreen(
             ) {
                 Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Paste", fontSize = 12.sp)
+                Text(strings.pasteBtn, fontSize = 12.sp, fontFamily = uiFont)
             }
             OutlinedButton(
                 onClick = onResetCandidates,
@@ -229,7 +233,7 @@ fun ResolversScreen(
             ) {
                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
                 Spacer(Modifier.width(4.dp))
-                Text("Defaults", fontSize = 12.sp)
+                Text(strings.defaultsBtn, fontSize = 12.sp, fontFamily = uiFont)
             }
         }
 
@@ -246,25 +250,25 @@ fun ResolversScreen(
                 selected = candidateSourceName == "Global Anycast",
                 onClick = {
                     onApplyPreset("Global Anycast", DEFAULT_PUBLIC_RESOLVERS)
-                    Toast.makeText(ctx, "Loaded ${DEFAULT_PUBLIC_RESOLVERS.size} Global Anycast DNS", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(ctx, "${strings.presetGlobal} (${DEFAULT_PUBLIC_RESOLVERS.size})", Toast.LENGTH_SHORT).show()
                 },
-                label = { Text("Global (${DEFAULT_PUBLIC_RESOLVERS.size})", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                label = { Text("${strings.presetGlobal} (${DEFAULT_PUBLIC_RESOLVERS.size})", fontSize = 10.sp, fontFamily = uiMono) }
             )
             FilterChip(
                 selected = candidateSourceName == "Privacy DNS",
                 onClick = {
                     onApplyPreset("Privacy DNS", PRIVACY_RESOLVERS)
-                    Toast.makeText(ctx, "Loaded ${PRIVACY_RESOLVERS.size} Privacy DNS", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(ctx, "${strings.presetPrivacy} (${PRIVACY_RESOLVERS.size})", Toast.LENGTH_SHORT).show()
                 },
-                label = { Text("Privacy (${PRIVACY_RESOLVERS.size})", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                label = { Text("${strings.presetPrivacy} (${PRIVACY_RESOLVERS.size})", fontSize = 10.sp, fontFamily = uiMono) }
             )
             FilterChip(
                 selected = candidateSourceName == "Regional / Iran",
                 onClick = {
                     onApplyPreset("Regional / Iran", REGIONAL_IRAN_RESOLVERS)
-                    Toast.makeText(ctx, "Loaded ${REGIONAL_IRAN_RESOLVERS.size} Regional DNS", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(ctx, "${strings.presetIran} (${REGIONAL_IRAN_RESOLVERS.size})", Toast.LENGTH_SHORT).show()
                 },
-                label = { Text("Regional / Iran (${REGIONAL_IRAN_RESOLVERS.size})", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                label = { Text("${strings.presetIran} (${REGIONAL_IRAN_RESOLVERS.size})", fontSize = 10.sp, fontFamily = uiMono) }
             )
         }
 
@@ -278,10 +282,11 @@ fun ResolversScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Auto-use & expand pool on Connect", fontSize = 12.sp, color = SignalColors.TextPrimary)
+                    Text(strings.autoExpandTitle, fontSize = 12.sp, fontFamily = uiFont, color = SignalColors.TextPrimary)
                     Text(
-                        "Locks onto the fastest stable resolver, then scales across backups automatically",
+                        strings.autoExpandDesc,
                         fontSize = 10.sp,
+                        fontFamily = uiFont,
                         color = SignalColors.TextMuted
                     )
                 }
@@ -298,12 +303,11 @@ fun ResolversScreen(
 
         Spacer(Modifier.height(6.dp))
 
-        // Carriers are now auto-negotiated per resolver by the DNS engine (optional override in Settings).
         Text(
-            text = "DNS carriers negotiated automatically per resolver (zero manual setup).",
+            text = strings.autoCarrierHint,
             color = SignalColors.TextMuted,
             fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace
+            fontFamily = uiMono
         )
 
         if (probing) {
@@ -351,7 +355,7 @@ fun ResolversScreen(
                     ) {
                         Icon(Icons.Rounded.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(3.dp))
-                        Text("Use Live & Connect", fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text(strings.useLiveConnect, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = uiFont)
                     }
                     OutlinedButton(
                         onClick = {
@@ -361,23 +365,23 @@ fun ResolversScreen(
                                 type = "text/plain"
                                 putExtra(Intent.EXTRA_TEXT, dump)
                             }
-                            ctx.startActivity(Intent.createChooser(share, "Export Alive Resolvers"))
+                            ctx.startActivity(Intent.createChooser(share, strings.exportBtn))
                         },
                         shape = RoundedCornerShape(10.dp),
                         border = BorderStroke(1.dp, SignalColors.BorderBright)
                     ) {
                         Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(14.dp))
                         Spacer(Modifier.width(4.dp))
-                        Text("Export", fontSize = 11.sp)
+                        Text(strings.exportBtn, fontSize = 11.sp, fontFamily = uiFont)
                     }
                 }
                 FilterChip(
                     selected = sortByCarriers,
                     onClick = { sortByCarriers = !sortByCarriers },
-                    label = { Text(if (sortByCarriers) "Sort: Carriers" else "Sort: RTT", fontSize = 10.sp) }
+                    label = { Text(if (sortByCarriers) strings.sortCarriers else strings.sortRtt, fontSize = 10.sp, fontFamily = uiFont) }
                 )
                 TextButton(onClick = onClearResults) {
-                    Text("Clear", fontSize = 11.sp, color = SignalColors.TextMuted)
+                    Text(strings.clear, fontSize = 11.sp, fontFamily = uiFont, color = SignalColors.TextMuted)
                 }
             }
             Row(
@@ -391,10 +395,16 @@ fun ResolversScreen(
                         ResultFilter.ALIVE -> aliveCount
                         ResultFilter.FAIL -> probeResults.size - aliveCount
                     }
+                    val fLabel = when (f) {
+                        ResultFilter.ALL -> strings.filterAll
+                        ResultFilter.VERIFIED -> strings.filterVerified
+                        ResultFilter.ALIVE -> strings.filterAlive
+                        ResultFilter.FAIL -> strings.filterFail
+                    }
                     FilterChip(
                         selected = resultFilter == f,
                         onClick = { resultFilter = f },
-                        label = { Text("${f.label} ($count)", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                        label = { Text("$fLabel ($count)", fontSize = 10.sp, fontFamily = uiMono) }
                     )
                 }
             }
@@ -407,10 +417,10 @@ fun ResolversScreen(
             LazyColumn(verticalArrangement = Arrangement.spacedBy(7.dp)) {
                 item {
                     Text(
-                        "ACTIVE (${activeResolvers.size}): ${activeResolvers.take(5).joinToString(", ")}${if (activeResolvers.size > 5) "…" else ""}",
+                        "${strings.activeLabel} (${activeResolvers.size}): ${activeResolvers.take(5).joinToString(", ")}${if (activeResolvers.size > 5) "…" else ""}",
                         color = SignalColors.Coffee,
                         fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = uiMono
                     )
                 }
                 items(preview, key = { it }) { ip ->
@@ -605,13 +615,13 @@ fun ResolversScreen(
         AlertDialog(
             onDismissRequest = { showAddDialog = false },
             containerColor = SignalColors.Card,
-            title = { Text("Paste Resolvers") },
+            title = { Text(strings.pasteResolversTitle, fontFamily = uiFont) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedTextField(
                         value = text,
                         onValueChange = { text = it },
-                        label = { Text("IPs or IP:port (newline / comma)") },
+                        label = { Text(strings.ipsLabel, fontFamily = uiFont) },
                         minLines = 5,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -622,19 +632,19 @@ fun ResolversScreen(
                     }) {
                         Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("Paste from clipboard")
+                        Text(strings.pasteClipboard, fontFamily = uiFont)
                     }
                 }
             },
             confirmButton = {
                 Button(onClick = {
                     val cnt = onAddCandidates(text, "Custom list")
-                    Toast.makeText(ctx, "Added $cnt valid IP(s)", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(ctx, "+$cnt", Toast.LENGTH_SHORT).show()
                     showAddDialog = false
-                }) { Text("Add") }
+                }) { Text(strings.addBtn, fontFamily = uiFont) }
             },
             dismissButton = {
-                TextButton(onClick = { showAddDialog = false }) { Text("Cancel") }
+                TextButton(onClick = { showAddDialog = false }) { Text(strings.cancel, fontFamily = uiFont) }
             }
         )
     }

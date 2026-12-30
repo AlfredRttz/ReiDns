@@ -18,6 +18,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
@@ -32,6 +33,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -40,8 +42,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.reidns.client.model.LogItem
@@ -49,7 +53,10 @@ import io.reidns.client.model.SelfTestReport
 import io.reidns.client.ui.UiStrings
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.components.SignalBadge
+import io.reidns.client.ui.theme.LocalIsRtl
+import io.reidns.client.ui.theme.LocalUiFont
 import io.reidns.client.ui.theme.SignalColors
+import io.reidns.client.ui.theme.mirrorInRtl
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -63,9 +70,12 @@ fun LogsScreen(
     testingHealth: Boolean,
     onRunHealthCheck: () -> Unit,
     onBuildDiagnostics: () -> String,
-    onClear: () -> Unit
+    onClear: () -> Unit,
+    onBack: () -> Unit
 ) {
     val ctx = LocalContext.current
+    val isRtl = LocalIsRtl.current
+    val uiFont = LocalUiFont.current
     var filter by remember { mutableStateOf("ALL") }
     var search by remember { mutableStateOf("") }
     var autoScroll by remember { mutableStateOf(true) }
@@ -110,7 +120,23 @@ fun LogsScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(strings.diagnosticsTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onBack) {
+                    Icon(
+                        Icons.Rounded.ArrowBack,
+                        contentDescription = strings.back,
+                        tint = SignalColors.TextPrimary,
+                        modifier = Modifier.mirrorInRtl(isRtl)
+                    )
+                }
+                Text(
+                    strings.diagnosticsTitle,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = uiFont,
+                    color = SignalColors.TextPrimary
+                )
+            }
             Row {
                 IconButton(onClick = {
                     val share = Intent(Intent.ACTION_SEND).apply {
@@ -118,24 +144,24 @@ fun LogsScreen(
                         putExtra(Intent.EXTRA_SUBJECT, "ReiDns Diagnostics Bundle")
                         putExtra(Intent.EXTRA_TEXT, onBuildDiagnostics())
                     }
-                    ctx.startActivity(Intent.createChooser(share, "Export Sanitized Diagnostics"))
+                    ctx.startActivity(Intent.createChooser(share, strings.diagnosticsTitle))
                 }) {
-                    Icon(Icons.Rounded.BugReport, contentDescription = "Diagnostics bundle", tint = SignalColors.Coffee, modifier = Modifier.size(19.dp))
+                    Icon(Icons.Rounded.BugReport, contentDescription = "Diagnostics", tint = SignalColors.Coffee, modifier = Modifier.size(19.dp))
                 }
-                IconButton(onClick = { copyText(ctx, "Logs", formatDump()) }) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy logs", tint = SignalColors.TextSecondary, modifier = Modifier.size(18.dp))
+                IconButton(onClick = { copyText(ctx, strings.logsBtn, formatDump()) }) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = strings.copy, tint = SignalColors.TextSecondary, modifier = Modifier.size(18.dp))
                 }
                 IconButton(onClick = {
                     val share = Intent(Intent.ACTION_SEND).apply {
                         type = "text/plain"
                         putExtra(Intent.EXTRA_TEXT, formatDump())
                     }
-                    ctx.startActivity(Intent.createChooser(share, "Share ReiDns Logs"))
+                    ctx.startActivity(Intent.createChooser(share, strings.share))
                 }) {
-                    Icon(Icons.Rounded.Share, contentDescription = "Share logs", tint = SignalColors.TextSecondary, modifier = Modifier.size(18.dp))
+                    Icon(Icons.Rounded.Share, contentDescription = strings.share, tint = SignalColors.TextSecondary, modifier = Modifier.size(18.dp))
                 }
                 IconButton(onClick = onClear) {
-                    Icon(Icons.Rounded.DeleteSweep, contentDescription = "Clear logs", tint = SignalColors.TextSecondary, modifier = Modifier.size(20.dp))
+                    Icon(Icons.Rounded.DeleteSweep, contentDescription = strings.clear, tint = SignalColors.TextSecondary, modifier = Modifier.size(20.dp))
                 }
             }
         }
@@ -165,7 +191,7 @@ fun LogsScreen(
                             )
                         }
                     } else {
-                        Text("Run DNS + HTTP check", fontSize = 12.sp, color = SignalColors.TextSecondary)
+                        Text(strings.runDnsHttpCheck, fontSize = 12.sp, fontFamily = uiFont, color = SignalColors.TextSecondary)
                     }
                 }
                 OutlinedButton(
@@ -177,7 +203,7 @@ fun LogsScreen(
                     if (testingHealth) {
                         CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 2.dp, color = SignalColors.Coffee)
                     } else {
-                        Text("Test", fontSize = 11.sp, color = if (connected) SignalColors.Coffee else SignalColors.TextMuted)
+                        Text(strings.testBtn, fontSize = 11.sp, fontFamily = uiFont, color = if (connected) SignalColors.Coffee else SignalColors.TextMuted)
                     }
                 }
             }
@@ -188,7 +214,7 @@ fun LogsScreen(
         OutlinedTextField(
             value = search,
             onValueChange = { search = it },
-            placeholder = { Text("Filter tag or message…", fontSize = 12.sp) },
+            placeholder = { Text(strings.filterLogsHint, fontSize = 12.sp, fontFamily = uiFont) },
             leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(16.dp)) },
             singleLine = true,
             modifier = Modifier.fillMaxWidth()
@@ -196,50 +222,54 @@ fun LogsScreen(
 
         Spacer(Modifier.height(6.dp))
 
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            listOf("ALL", "INFO", "WARN", "ERROR", "DEBUG").forEach { lvl ->
+        CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                listOf("ALL", "INFO", "WARN", "ERROR", "DEBUG").forEach { lvl ->
+                    FilterChip(
+                        selected = filter == lvl,
+                        onClick = { filter = lvl },
+                        label = { Text("$lvl (${counts[lvl] ?: 0})", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                    )
+                }
                 FilterChip(
-                    selected = filter == lvl,
-                    onClick = { filter = lvl },
-                    label = { Text("$lvl (${counts[lvl] ?: 0})", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                    selected = autoScroll,
+                    onClick = { autoScroll = !autoScroll },
+                    label = { Text("TAIL", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
                 )
             }
-            FilterChip(
-                selected = autoScroll,
-                onClick = { autoScroll = !autoScroll },
-                label = { Text("TAIL", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
-            )
         }
 
         Spacer(Modifier.height(8.dp))
 
         BentoCard(modifier = Modifier.fillMaxSize()) {
             if (filtered.isEmpty()) {
-                Text("No matching log events.", color = SignalColors.TextMuted, fontFamily = FontFamily.Monospace, fontSize = 12.sp)
+                Text(strings.noLogs, color = SignalColors.TextMuted, fontFamily = uiFont, fontSize = 12.sp)
             } else {
-                LazyColumn(
-                    state = listState,
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(filtered, key = { it.id }) { item ->
-                        val color = when (item.level.uppercase()) {
-                            "ERROR" -> SignalColors.Coral
-                            "WARN" -> SignalColors.Amber
-                            "DEBUG" -> SignalColors.TextMuted
-                            else -> SignalColors.Coffee
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    LazyColumn(
+                        state = listState,
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(filtered, key = { it.id }) { item ->
+                            val color = when (item.level.uppercase()) {
+                                "ERROR" -> SignalColors.Coral
+                                "WARN" -> SignalColors.Amber
+                                "DEBUG" -> SignalColors.TextMuted
+                                else -> SignalColors.Coffee
+                            }
+                            Text(
+                                text = "${fmt.format(Date(item.tsMs))} [${item.level}/${item.tag}] ${item.msg}",
+                                color = color,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                lineHeight = 15.sp
+                            )
                         }
-                        Text(
-                            text = "${fmt.format(Date(item.tsMs))} [${item.level}/${item.tag}] ${item.msg}",
-                            color = color,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            lineHeight = 15.sp
-                        )
                     }
                 }
             }

@@ -1,14 +1,8 @@
 package io.reidns.client.ui.screens
 
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -28,13 +22,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ChevronRight
-import androidx.compose.material.icons.rounded.ContentCopy
-import androidx.compose.material.icons.rounded.ContentPaste
-import androidx.compose.material.icons.rounded.EnhancedEncryption
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.SystemUpdate
-import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -43,29 +33,27 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.reidns.client.BuildConfig
-import io.reidns.client.R
 import io.reidns.client.model.ALL_CARRIERS
 import io.reidns.client.model.AppLanguage
 import io.reidns.client.model.AppSettings
@@ -73,8 +61,11 @@ import io.reidns.client.model.TrafficProfileMode
 import io.reidns.client.ui.UiStrings
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.components.SegmentedModeSwitch
-import io.reidns.client.ui.components.SignalBadge
+import io.reidns.client.ui.theme.LocalIsRtl
+import io.reidns.client.ui.theme.LocalUiFont
+import io.reidns.client.ui.theme.LocalUiMonoFont
 import io.reidns.client.ui.theme.SignalColors
+import io.reidns.client.ui.theme.mirrorInRtl
 import io.reidns.client.update.UpdateManager
 import io.reidns.client.update.UpdateUiState
 
@@ -82,18 +73,18 @@ import io.reidns.client.update.UpdateUiState
 fun SettingsScreen(
     settings: AppSettings,
     strings: UiStrings,
-    nativeVersion: String,
-    certSha256: String,
     updateState: UpdateUiState,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit,
     onCheckForUpdates: () -> Unit,
     onOpenUpdateDialog: () -> Unit,
     onOpenSplitTunnel: () -> Unit,
-    onExportBackup: () -> String,
-    onImportBackup: (String) -> Result<Int>,
     onBack: () -> Unit
 ) {
     val ctx = LocalContext.current
+    val isRtl = LocalIsRtl.current
+    val uiFont = LocalUiFont.current
+    val uiMono = LocalUiMonoFont.current
+
     var socksText by remember(settings.socksPort) { mutableStateOf(settings.socksPort.toString()) }
     var httpText by remember(settings.httpPort) { mutableStateOf(settings.httpPort.toString()) }
     var dnsText by remember(settings.remoteDns) { mutableStateOf(settings.remoteDns) }
@@ -109,9 +100,20 @@ fun SettingsScreen(
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             IconButton(onClick = onBack) {
-                Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = SignalColors.TextPrimary)
+                Icon(
+                    Icons.Rounded.ArrowBack,
+                    contentDescription = strings.back,
+                    tint = SignalColors.TextPrimary,
+                    modifier = Modifier.mirrorInRtl(isRtl)
+                )
             }
-            Text(strings.settings, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
+            Text(
+                strings.settings,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = uiFont,
+                color = SignalColors.TextPrimary
+            )
         }
 
         // Direct In-App Update Card
@@ -142,18 +144,19 @@ fun SettingsScreen(
                     val avail = updateState.available
                     val errText = updateState.error
                     Column {
-                        SectionLabel("APP UPDATES")
+                        SectionLabel(strings.appUpdatesSection)
                         Text(
                             text = when {
                                 avail != null ->
                                     "${strings.updateAvailable}: v${avail.versionName} (${avail.tagName})"
-                                updateState.checking -> "Checking GitHub releases…"
-                                updateState.upToDate -> "${strings.upToDate} · v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE})"
+                                updateState.checking -> strings.checkingUpdates
+                                updateState.upToDate -> "${strings.upToDate} · v${BuildConfig.VERSION_NAME}"
                                 !errText.isNullOrBlank() -> errText
-                                else -> "v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE}) · Direct GitHub OTA"
+                                else -> "v${BuildConfig.VERSION_NAME} · ${strings.directGithubOta}"
                             },
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
+                            fontFamily = uiFont,
                             color = when {
                                 avail != null -> SignalColors.Amber
                                 !errText.isNullOrBlank() -> SignalColors.Coral
@@ -164,6 +167,7 @@ fun SettingsScreen(
                         )
                     }
                 }
+                Spacer(Modifier.width(8.dp))
                 if (updateState.available != null) {
                     Button(
                         onClick = onOpenUpdateDialog,
@@ -173,7 +177,7 @@ fun SettingsScreen(
                             contentColor = SignalColors.TextPrimary
                         )
                     ) {
-                        Text(strings.updateNow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text(strings.updateNow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, fontFamily = uiFont)
                     }
                 } else {
                     OutlinedButton(
@@ -189,20 +193,20 @@ fun SettingsScreen(
                                 color = SignalColors.Coffee
                             )
                         } else {
-                            Text(strings.checkUpdates, color = SignalColors.Coffee, fontSize = 11.sp)
+                            Text(strings.checkUpdates, color = SignalColors.Coffee, fontSize = 11.sp, fontFamily = uiFont)
                         }
                     }
                 }
             }
             Spacer(Modifier.height(6.dp))
-            ToggleRow("Auto-check for updates on launch", settings.autoCheckUpdates) { v ->
+            ToggleRow(strings.autoCheckUpdates, settings.autoCheckUpdates) { v ->
                 onUpdate { s -> s.copy(autoCheckUpdates = v) }
             }
         }
 
         // Language Selector
         BentoCard(modifier = Modifier.fillMaxWidth()) {
-            SectionLabel(strings.languageLabel.uppercase())
+            SectionLabel(strings.languageLabel)
             Spacer(Modifier.height(8.dp))
             SegmentedModeSwitch(
                 options = listOf(AppLanguage.EN.id to AppLanguage.EN.label, AppLanguage.FA.id to AppLanguage.FA.label),
@@ -228,30 +232,41 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    SectionLabel("SPLIT TUNNELING (PER-APP)")
+                    SectionLabel(strings.splitTunnelSection)
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        "${settings.splitMode.label} · ${settings.splitApps.size} app(s)",
+                        text = if (isRtl) {
+                            "${strings.splitModeLabel(settings.splitMode)} · ${settings.splitApps.size} برنامه"
+                        } else {
+                            "${strings.splitModeLabel(settings.splitMode)} · ${settings.splitApps.size} app(s)"
+                        },
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold,
+                        fontFamily = uiFont,
                         color = SignalColors.TextPrimary
                     )
                     Text(
-                        "Choose Only Selected or Bypass Selected apps",
+                        strings.splitTunnelDesc,
                         fontSize = 11.sp,
+                        fontFamily = uiFont,
                         color = SignalColors.TextSecondary
                     )
                 }
-                Icon(Icons.Rounded.ChevronRight, contentDescription = null, tint = SignalColors.Coffee)
+                Icon(
+                    Icons.Rounded.ChevronRight,
+                    contentDescription = null,
+                    tint = SignalColors.Coffee,
+                    modifier = Modifier.mirrorInRtl(isRtl)
+                )
             }
         }
 
         // Traffic Speed Profile & Tunnel Engine
         BentoCard(modifier = Modifier.fillMaxWidth()) {
-            SectionLabel(strings.trafficProfile.uppercase())
+            SectionLabel(strings.trafficProfileSection)
             Spacer(Modifier.height(8.dp))
             SegmentedModeSwitch(
-                options = TrafficProfileMode.entries.map { it.id to it.label.uppercase() },
+                options = TrafficProfileMode.entries.map { it.id to strings.trafficProfileLabel(it) },
                 selectedId = settings.trafficProfile.id,
                 onSelect = { id ->
                     val prof = TrafficProfileMode.entries.firstOrNull { it.id == id } ?: TrafficProfileMode.TURBO
@@ -261,10 +276,10 @@ fun SettingsScreen(
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = settings.trafficProfile.subtitle,
+                text = strings.trafficProfileSubtitle(settings.trafficProfile),
                 color = SignalColors.Coffee,
                 fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace
+                fontFamily = uiMono
             )
             Spacer(Modifier.height(10.dp))
             Row(
@@ -276,58 +291,67 @@ fun SettingsScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("DNS Carrier Selection", fontSize = 12.sp, color = SignalColors.TextPrimary)
+                    Text(strings.dnsCarrierSelection, fontSize = 12.sp, fontFamily = uiFont, color = SignalColors.TextPrimary)
                     Text(
                         if (settings.carrierOverride.isBlank() || settings.carrierOverride == "auto")
-                            "Automatic per resolver (recommended — managed by DNS engine)"
+                            strings.carrierAutoDesc
                         else
-                            "Manual override: ${settings.carrierOverride.uppercase()}",
+                            "${strings.carrierOverrideDesc}: ${settings.carrierOverride.uppercase()}",
                         fontSize = 10.sp,
+                        fontFamily = uiFont,
                         color = SignalColors.TextMuted
                     )
                 }
-                Text(if (showAdvancedCarrier) "Hide" else "Override", fontSize = 11.sp, color = SignalColors.Ice)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    if (showAdvancedCarrier) strings.hide else strings.overrideLabel,
+                    fontSize = 11.sp,
+                    fontFamily = uiFont,
+                    color = SignalColors.Ice
+                )
             }
             if (showAdvancedCarrier) {
                 Spacer(Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    (listOf("", "auto") + ALL_CARRIERS).forEach { c ->
-                        val label = if (c.isEmpty()) "AUTO" else c.uppercase()
-                        FilterChip(
-                            selected = settings.carrierOverride == c,
-                            onClick = { onUpdate { s -> s.copy(carrierOverride = c) } },
-                            label = { Text(label, fontSize = 10.sp) }
-                        )
+                CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                    Row(
+                        modifier = Modifier.horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        (listOf("", "auto") + ALL_CARRIERS).forEach { c ->
+                            val label = if (c.isEmpty()) "AUTO" else c.uppercase()
+                            FilterChip(
+                                selected = settings.carrierOverride == c,
+                                onClick = { onUpdate { s -> s.copy(carrierOverride = c) } },
+                                label = { Text(label, fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                            )
+                        }
                     }
                 }
             }
             Spacer(Modifier.height(6.dp))
-            ToggleRow("Iran-Safe Mode (Q101 + 512B + Stealth)", settings.iranSafe) { v ->
+            ToggleRow(strings.iranSafeToggle, settings.iranSafe) { v ->
                 onUpdate { s -> s.copy(iranSafe = v) }
             }
-            ToggleRow("Adaptive Cauchy Reed-Solomon FEC", settings.enableFec) { v ->
+            ToggleRow(strings.fecToggle, settings.enableFec) { v ->
                 onUpdate { s -> s.copy(enableFec = v) }
             }
-            ToggleRow("LZ4 Super-Pack Compression", settings.enableCompression) { v ->
+            ToggleRow(strings.lz4Toggle, settings.enableCompression) { v ->
                 onUpdate { s -> s.copy(enableCompression = v) }
             }
-            ToggleRow("TCP/53 Framing (fallback)", settings.tcpDns) { v ->
+            ToggleRow(strings.tcpDnsToggle, settings.tcpDns) { v ->
                 onUpdate { s -> s.copy(tcpDns = v) }
             }
-            ToggleRow("Auto-Reconnect", settings.autoReconnect) { v ->
+            ToggleRow(strings.autoReconnectToggle, settings.autoReconnect) { v ->
                 onUpdate { s -> s.copy(autoReconnect = v) }
             }
-            ToggleRow("Auto-discover live resolvers from list", settings.autoDiscover) { v ->
+            ToggleRow(strings.autoDiscoverToggle, settings.autoDiscover) { v ->
                 onUpdate { s -> s.copy(autoDiscover = v) }
             }
         }
 
         // Local Proxy Ports
         BentoCard(modifier = Modifier.fillMaxWidth()) {
-            SectionLabel("LOCAL PROXY PORTS")
+            SectionLabel(strings.localProxyPortsSection)
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -338,7 +362,7 @@ fun SettingsScreen(
                             onUpdate { s -> s.copy(socksPort = port) }
                         }
                     },
-                    label = { Text("SOCKS5") },
+                    label = { Text(strings.socks5Label, fontFamily = uiFont) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     modifier = Modifier.weight(1f)
@@ -351,7 +375,7 @@ fun SettingsScreen(
                             onUpdate { s -> s.copy(httpPort = port) }
                         }
                     },
-                    label = { Text("HTTP (0=off)") },
+                    label = { Text(strings.httpOffLabel, fontFamily = uiFont) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     modifier = Modifier.weight(1f)
@@ -361,7 +385,7 @@ fun SettingsScreen(
 
         // VPN & Routing
         BentoCard(modifier = Modifier.fillMaxWidth()) {
-            SectionLabel("VPN & ROUTING")
+            SectionLabel(strings.vpnRoutingSection)
             Spacer(Modifier.height(8.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -370,7 +394,7 @@ fun SettingsScreen(
                         dnsText = it
                         onUpdate { s -> s.copy(remoteDns = it) }
                     },
-                    label = { Text("Tunnel DNS") },
+                    label = { Text(strings.tunnelDnsLabel, fontFamily = uiFont) },
                     singleLine = true,
                     modifier = Modifier.weight(1.4f)
                 )
@@ -382,239 +406,111 @@ fun SettingsScreen(
                             onUpdate { s -> s.copy(tunMtu = v) }
                         }
                     },
-                    label = { Text("MTU") },
+                    label = { Text(strings.mtuLabel, fontFamily = uiFont) },
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                     singleLine = true,
                     modifier = Modifier.weight(0.8f)
                 )
             }
             Spacer(Modifier.height(4.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53").forEach { d ->
-                    FilterChip(
-                        selected = settings.remoteDns == d,
-                        onClick = { onUpdate { s -> s.copy(remoteDns = d) } },
-                        label = { Text(d, fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
-                    )
+            CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("1.1.1.1:53", "8.8.8.8:53", "9.9.9.9:53").forEach { d ->
+                        FilterChip(
+                            selected = settings.remoteDns == d,
+                            onClick = { onUpdate { s -> s.copy(remoteDns = d) } },
+                            label = { Text(d, fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                        )
+                    }
                 }
             }
             Spacer(Modifier.height(8.dp))
-            ToggleRow("Reject QUIC (UDP 443/80 fast TCP)", settings.blockQuic) { v ->
+            ToggleRow(strings.rejectQuicToggle, settings.blockQuic) { v ->
                 onUpdate { s -> s.copy(blockQuic = v) }
             }
-            ToggleRow("IPv6 inside VPN (experimental)", settings.enableIpv6) { v ->
+            ToggleRow(strings.ipv6Toggle, settings.enableIpv6) { v ->
                 onUpdate { s -> s.copy(enableIpv6 = v) }
             }
-            ToggleRow("Resume on device boot", settings.startOnBoot) { v ->
+            ToggleRow(strings.resumeOnBootToggle, settings.startOnBoot) { v ->
                 onUpdate { s -> s.copy(startOnBoot = v) }
             }
         }
 
-        // Brand, Creator Attribution, Cryptography & Backup Card
+        // Minimal Creator Card with "GitHub developer" button
         BentoCard(
             modifier = Modifier.fillMaxWidth(),
             borderColor = SignalColors.Coffee.copy(alpha = 0.45f)
         ) {
-            SectionLabel("ABOUT & CREATOR")
-            Spacer(Modifier.height(10.dp))
+            SectionLabel(strings.creatorSection)
+            Spacer(Modifier.height(8.dp))
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Image(
-                    painter = painterResource(R.drawable.reidns_logo_mark),
-                    contentDescription = "ReiDns Logo",
-                    modifier = Modifier
-                        .size(54.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(Color.Black)
-                        .border(1.dp, SignalColors.Coffee.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
-                )
-                Column(modifier = Modifier.weight(1f)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Text(
-                            text = "ReiDns",
-                            color = SignalColors.TextPrimary,
-                            fontSize = 18.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                        SignalBadge("v${BuildConfig.VERSION_NAME}", SignalColors.Coffee)
-                        SignalBadge("GPL-3.0", SignalColors.Ice)
-                    }
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        text = "Build #${BuildConfig.VERSION_CODE} · Rust Core v$nativeVersion",
-                        color = SignalColors.TextSecondary,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-
-            // Dedicated Creator Attribution Pill
-            Surface(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
-                    .clickable {
-                        runCatching {
-                            ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateManager.REPO_URL)))
-                        }
-                    },
-                shape = RoundedCornerShape(12.dp),
-                color = SignalColors.Elevated,
-                border = BorderStroke(1.dp, SignalColors.Coffee.copy(alpha = 0.4f))
-            ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            Icons.Rounded.Person,
-                            contentDescription = null,
-                            tint = SignalColors.Coffee,
-                            modifier = Modifier.size(20.dp)
-                        )
-                        Column {
-                            Text(
-                                text = strings.creatorCredit,
-                                color = SignalColors.TextPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                            Text(
-                                text = "github.com/AlfredRttz/ReiDns",
-                                color = SignalColors.Coffee,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                    }
-                    Icon(
-                        Icons.Rounded.OpenInNew,
-                        contentDescription = "Open GitHub",
-                        tint = SignalColors.TextSecondary,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            // Cryptography Summary Row
-            Row(
-                verticalAlignment = Alignment.Top,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.padding(vertical = 4.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Icon(
-                    Icons.Rounded.EnhancedEncryption,
+                    Icons.Rounded.Person,
                     contentDescription = null,
-                    tint = SignalColors.Ice,
+                    tint = SignalColors.Coffee,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = strings.creatorName,
+                    color = SignalColors.TextPrimary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = uiFont
+                )
+            }
+            Spacer(Modifier.height(10.dp))
+            Button(
+                onClick = {
+                    runCatching {
+                        ctx.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(UpdateManager.REPO_URL)))
+                    }
+                },
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = SignalColors.CoffeeDeep,
+                    contentColor = SignalColors.TextPrimary
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = strings.githubDeveloperBtn,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = uiFont
+                )
+                Spacer(Modifier.width(8.dp))
+                Icon(
+                    Icons.Rounded.OpenInNew,
+                    contentDescription = null,
                     modifier = Modifier.size(16.dp)
                 )
-                Column {
-                    Text(
-                        "CRYPTO SUITE V2",
-                        color = SignalColors.TextMuted,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Text(
-                        "Ed25519 full-transcript · X25519 · BLAKE3 65K-pkt forward-secret ratchet · RFC 8446 nonce salt · Optional 256-bit PQ-PSK · ChaCha20-Poly1305",
-                        color = SignalColors.TextSecondary,
-                        fontSize = 10.sp,
-                        lineHeight = 14.sp
-                    )
-                }
-            }
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { copyText(ctx, "APK Signing SHA-256", certSha256) }
-                    .padding(vertical = 4.dp)
-            ) {
-                Icon(Icons.Rounded.VerifiedUser, contentDescription = null, tint = SignalColors.Coffee, modifier = Modifier.size(16.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("SIGNING CERT SHA-256 (tap to copy)", color = SignalColors.TextMuted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
-                    Text(
-                        certSha256,
-                        color = SignalColors.Coffee,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(10.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedButton(
-                    onClick = { copyText(ctx, "ReiDns Backup JSON", onExportBackup()) },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SignalColors.BorderBright),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, tint = SignalColors.Coffee, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Export JSON", color = SignalColors.TextPrimary, fontSize = 11.sp)
-                }
-                OutlinedButton(
-                    onClick = {
-                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                        val clip = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
-                        if (clip.isBlank()) {
-                            Toast.makeText(ctx, "Clipboard is empty", Toast.LENGTH_SHORT).show()
-                        } else {
-                            onImportBackup(clip)
-                                .onSuccess { Toast.makeText(ctx, "Restored backup ($it profiles)", Toast.LENGTH_SHORT).show() }
-                                .onFailure { Toast.makeText(ctx, it.message ?: "Invalid backup", Toast.LENGTH_LONG).show() }
-                        }
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SignalColors.BorderBright),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, tint = SignalColors.Ice, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Import JSON", color = SignalColors.TextPrimary, fontSize = 11.sp)
-                }
             }
         }
+
         Spacer(Modifier.height(12.dp))
     }
 }
 
 @Composable
 private fun SectionLabel(text: String) {
+    val isRtl = LocalIsRtl.current
+    val mono = LocalUiMonoFont.current
     Text(
         text = text,
         color = SignalColors.TextMuted,
-        fontSize = 10.sp,
-        fontFamily = FontFamily.Monospace,
-        letterSpacing = 0.7.sp
+        fontSize = if (isRtl) 11.sp else 10.sp,
+        fontWeight = if (isRtl) FontWeight.SemiBold else FontWeight.Medium,
+        fontFamily = mono,
+        letterSpacing = if (isRtl) 0.sp else 0.7.sp
     )
 }
 
 @Composable
 private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+    val uiFont = LocalUiFont.current
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -623,7 +519,15 @@ private fun ToggleRow(label: String, checked: Boolean, onChange: (Boolean) -> Un
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(label, fontSize = 13.sp, color = SignalColors.TextPrimary, modifier = Modifier.weight(1f))
+        Text(
+            label,
+            fontSize = 13.sp,
+            fontFamily = uiFont,
+            color = SignalColors.TextPrimary,
+            modifier = Modifier
+                .weight(1f)
+                .padding(end = 12.dp)
+        )
         Switch(
             checked = checked,
             onCheckedChange = onChange,

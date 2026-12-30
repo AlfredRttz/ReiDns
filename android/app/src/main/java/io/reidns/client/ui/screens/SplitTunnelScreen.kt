@@ -58,15 +58,21 @@ import androidx.compose.ui.unit.sp
 import io.reidns.client.model.AppEntry
 import io.reidns.client.model.AppSettings
 import io.reidns.client.model.SplitMode
+import io.reidns.client.ui.UiStrings
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.components.SignalBadge
+import io.reidns.client.ui.theme.LocalIsRtl
+import io.reidns.client.ui.theme.LocalUiFont
+import io.reidns.client.ui.theme.LocalUiMonoFont
 import io.reidns.client.ui.theme.SignalColors
+import io.reidns.client.ui.theme.mirrorInRtl
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 @Composable
 fun SplitTunnelScreen(
     settings: AppSettings,
+    strings: UiStrings,
     apps: List<AppEntry>,
     connected: Boolean,
     onLoadApps: () -> Unit,
@@ -75,6 +81,10 @@ fun SplitTunnelScreen(
     onBack: () -> Unit
 ) {
     LaunchedEffect(Unit) { onLoadApps() }
+    val isRtl = LocalIsRtl.current
+    val uiFont = LocalUiFont.current
+    val uiMono = LocalUiMonoFont.current
+
     var query by remember { mutableStateOf("") }
     var showSystem by remember { mutableStateOf(false) }
     var dirty by remember { mutableStateOf(false) }
@@ -92,9 +102,9 @@ fun SplitTunnelScreen(
     }
 
     val modeDesc = when (settings.splitMode) {
-        SplitMode.ALL -> "All apps route through ReiDns VPN (ReiDns itself is always bypassed to prevent loops)."
-        SplitMode.BYPASS -> "Selected apps bypass the VPN and connect directly (ideal for banks, local apps & games)."
-        SplitMode.ONLY -> "Only selected apps use the ReiDns VPN (e.g. Telegram, Instagram, browser)."
+        SplitMode.ALL -> strings.splitAllDesc
+        SplitMode.BYPASS -> strings.splitBypassDesc
+        SplitMode.ONLY -> strings.splitOnlyDesc
     }
 
     Column(
@@ -109,13 +119,24 @@ fun SplitTunnelScreen(
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onBack) {
-                    Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = SignalColors.TextPrimary)
+                    Icon(
+                        Icons.Rounded.ArrowBack,
+                        contentDescription = strings.back,
+                        tint = SignalColors.TextPrimary,
+                        modifier = Modifier.mirrorInRtl(isRtl)
+                    )
                 }
-                Text("Split Tunnel", fontSize = 21.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
+                Text(
+                    strings.splitTitle,
+                    fontSize = 21.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = uiFont,
+                    color = SignalColors.TextPrimary
+                )
             }
             if (settings.splitMode != SplitMode.ALL) {
                 SignalBadge(
-                    text = "${settings.splitApps.size} SELECTED",
+                    text = "${settings.splitApps.size} ${strings.selectedBadge}",
                     accent = SignalColors.Coffee
                 )
             }
@@ -134,7 +155,7 @@ fun SplitTunnelScreen(
                         onUpdate { s -> s.copy(splitMode = m) }
                         dirty = true
                     },
-                    label = { Text(m.label, fontSize = 11.sp, fontWeight = FontWeight.Medium) }
+                    label = { Text(strings.splitModeLabel(m), fontSize = 11.sp, fontWeight = FontWeight.Medium, fontFamily = uiFont) }
                 )
             }
         }
@@ -149,14 +170,10 @@ fun SplitTunnelScreen(
                 SignalColors.Border
             }
         ) {
-            Text(modeDesc, color = SignalColors.TextSecondary, fontSize = 12.sp)
+            Text(modeDesc, color = SignalColors.TextSecondary, fontSize = 12.sp, fontFamily = uiFont)
             if (settings.splitMode == SplitMode.ONLY && settings.splitApps.isEmpty()) {
                 Spacer(Modifier.height(4.dp))
-                Text(
-                    "Select at least 1 app below (with 0 selected, all apps temporarily route through VPN).",
-                    color = SignalColors.Amber,
-                    fontSize = 11.sp
-                )
+                Text(strings.splitOnlyEmptyWarn, color = SignalColors.Amber, fontSize = 11.sp, fontFamily = uiFont)
             }
             if (connected && dirty) {
                 Spacer(Modifier.height(8.dp))
@@ -174,7 +191,7 @@ fun SplitTunnelScreen(
                 ) {
                     Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Apply & Reconnect VPN", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                    Text(strings.applyReconnect, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, fontFamily = uiFont)
                 }
             }
         }
@@ -188,7 +205,7 @@ fun SplitTunnelScreen(
                 OutlinedTextField(
                     value = query,
                     onValueChange = { query = it },
-                    placeholder = { Text("Search apps or package…", fontSize = 12.sp) },
+                    placeholder = { Text(strings.searchAppsHint, fontSize = 12.sp, fontFamily = uiFont) },
                     leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
                     singleLine = true,
                     modifier = Modifier.weight(1f)
@@ -196,7 +213,7 @@ fun SplitTunnelScreen(
                 FilterChip(
                     selected = showSystem,
                     onClick = { showSystem = !showSystem },
-                    label = { Text("SYS", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+                    label = { Text(strings.sysLabel, fontSize = 10.sp, fontFamily = uiMono) }
                 )
             }
             Row(
@@ -205,10 +222,10 @@ fun SplitTunnelScreen(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "${filtered.size} app(s) shown",
+                    text = if (isRtl) "${filtered.size} برنامه" else "${filtered.size} app(s) shown",
                     color = SignalColors.TextMuted,
                     fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
+                    fontFamily = uiMono
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     TextButton(onClick = {
@@ -216,7 +233,7 @@ fun SplitTunnelScreen(
                         onUpdate { s -> s.copy(splitApps = s.splitApps + visiblePkgs) }
                         dirty = true
                     }) {
-                        Text("Select All", color = SignalColors.Coffee, fontSize = 11.sp)
+                        Text(strings.selectAll, color = SignalColors.Coffee, fontSize = 11.sp, fontFamily = uiFont)
                     }
                     OutlinedButton(
                         onClick = {
@@ -227,7 +244,7 @@ fun SplitTunnelScreen(
                         shape = RoundedCornerShape(8.dp),
                         border = BorderStroke(1.dp, SignalColors.BorderBright)
                     ) {
-                        Text("Clear", fontSize = 11.sp, color = SignalColors.TextSecondary)
+                        Text(strings.clear, fontSize = 11.sp, fontFamily = uiFont, color = SignalColors.TextSecondary)
                     }
                 }
             }
@@ -259,6 +276,7 @@ fun SplitTunnelScreen(
                                     app.label,
                                     fontSize = 14.sp,
                                     fontWeight = FontWeight.Medium,
+                                    fontFamily = uiFont,
                                     color = SignalColors.TextPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis

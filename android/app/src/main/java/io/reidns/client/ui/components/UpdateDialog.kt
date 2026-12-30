@@ -4,15 +4,11 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -37,17 +33,15 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.reidns.client.BuildConfig
-import io.reidns.client.R
 import io.reidns.client.model.formatBytes
+import io.reidns.client.ui.UiStrings
+import io.reidns.client.ui.theme.LocalUiFont
 import io.reidns.client.ui.theme.SignalColors
 import io.reidns.client.update.InstallLaunchOutcome
 import io.reidns.client.update.UpdateUiState
@@ -55,11 +49,13 @@ import io.reidns.client.update.UpdateUiState
 @Composable
 fun UpdateDialog(
     state: UpdateUiState,
+    strings: UiStrings,
     onDismiss: () -> Unit,
     onDownloadAndInstall: ((InstallLaunchOutcome, String?) -> Unit) -> Unit
 ) {
     val info = state.available ?: return
     val ctx = LocalContext.current
+    val uiFont = LocalUiFont.current
 
     AlertDialog(
         onDismissRequest = { if (!state.downloading) onDismiss() },
@@ -69,24 +65,22 @@ fun UpdateDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Image(
-                    painter = painterResource(R.drawable.reidns_logo_mark),
-                    contentDescription = "ReiDns",
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(Color.Black)
-                        .border(1.dp, SignalColors.Coffee.copy(alpha = 0.5f), RoundedCornerShape(8.dp))
+                Icon(
+                    Icons.Rounded.SystemUpdate,
+                    contentDescription = null,
+                    tint = SignalColors.Coffee,
+                    modifier = Modifier.size(28.dp)
                 )
                 Column {
                     Text(
-                        text = "ReiDns Update Ready",
+                        text = strings.updateDialogTitle,
                         color = SignalColors.TextPrimary,
                         fontWeight = FontWeight.Bold,
+                        fontFamily = uiFont,
                         fontSize = 16.sp
                     )
                     Text(
-                        text = "v${BuildConfig.VERSION_NAME} (#${BuildConfig.VERSION_CODE}) → v${info.versionName} (${info.tagName})",
+                        text = "v${BuildConfig.VERSION_NAME} → v${info.versionName} (${info.tagName})",
                         color = SignalColors.Coffee,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace
@@ -117,7 +111,7 @@ fun UpdateDialog(
                                 fontFamily = FontFamily.Monospace
                             )
                             Text(
-                                text = if (info.apkSizeBytes > 0L) formatBytes(info.apkSizeBytes) else "Signed release APK",
+                                text = if (info.apkSizeBytes > 0L) formatBytes(info.apkSizeBytes) else "Signed APK",
                                 color = SignalColors.TextMuted,
                                 fontSize = 10.sp,
                                 fontFamily = FontFamily.Monospace
@@ -175,14 +169,14 @@ fun UpdateDialog(
                         )
                         Text(
                             text = if (state.verifying) {
-                                "Verifying SHA-256 checksum…"
+                                strings.verifyingSha
                             } else {
                                 val pct = (state.progress * 100f).toInt()
                                 "${formatBytes(state.downloadedBytes)} / ${formatBytes(state.totalBytes)} ($pct%)"
                             },
                             color = SignalColors.TextSecondary,
                             fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace
+                            fontFamily = uiFont
                         )
                     }
                 }
@@ -205,12 +199,12 @@ fun UpdateDialog(
                     onDownloadAndInstall { outcome, err ->
                         when (outcome) {
                             InstallLaunchOutcome.LAUNCHED -> {
-                                Toast.makeText(ctx, "Launching installer…", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(ctx, strings.installApk, Toast.LENGTH_SHORT).show()
                             }
                             InstallLaunchOutcome.NEEDS_PERMISSION -> {
                                 Toast.makeText(
                                     ctx,
-                                    "Allow \"Install unknown apps\" for ReiDns, then tap Install again.",
+                                    if (strings.isRtl) "اجازه نصب برنامه ناشناس را فعال کنید و دوباره بزنید." else "Allow \"Install unknown apps\" for ReiDns, then tap Install again.",
                                     Toast.LENGTH_LONG
                                 ).show()
                             }
@@ -233,13 +227,14 @@ fun UpdateDialog(
                 Spacer(Modifier.width(5.dp))
                 Text(
                     text = when {
-                        state.downloading -> "Downloading…"
-                        state.verifying -> "Verifying…"
-                        state.readyApkPath != null -> "Install APK"
-                        else -> "Update Now"
+                        state.downloading -> strings.downloading
+                        state.verifying -> strings.verifyingSha
+                        state.readyApkPath != null -> strings.installApk
+                        else -> strings.updateNow
                     },
                     fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = uiFont
                 )
             }
         },
@@ -256,10 +251,10 @@ fun UpdateDialog(
                 ) {
                     Icon(Icons.Rounded.OpenInNew, contentDescription = null, modifier = Modifier.size(14.dp))
                     Spacer(Modifier.width(4.dp))
-                    Text("GitHub", fontSize = 11.sp)
+                    Text(strings.githubBtn, fontSize = 11.sp, fontFamily = uiFont)
                 }
                 TextButton(enabled = !state.downloading, onClick = onDismiss) {
-                    Text("Later", fontSize = 12.sp)
+                    Text(strings.later, fontSize = 12.sp, fontFamily = uiFont)
                 }
             }
         }

@@ -7,6 +7,7 @@ import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.provider.OpenableColumns
+import android.view.View
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -21,7 +22,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Shield
-import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -29,7 +29,6 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -38,9 +37,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.sp
+import io.reidns.client.model.AppLanguage
 import io.reidns.client.model.TunnelMode
 import io.reidns.client.ui.MainViewModel
 import io.reidns.client.ui.components.UpdateDialog
@@ -51,17 +49,17 @@ import io.reidns.client.ui.screens.SettingsScreen
 import io.reidns.client.ui.screens.SplitTunnelScreen
 import io.reidns.client.ui.screens.TunnelScreen
 import io.reidns.client.ui.stringsFor
+import io.reidns.client.ui.theme.LocalUiFont
 import io.reidns.client.ui.theme.ReiDnsTheme
 import io.reidns.client.ui.theme.SignalColors
 
 private enum class Tab(val icon: ImageVector) {
     TUNNEL(Icons.Rounded.Shield),
     PROFILES(Icons.Rounded.Dns),
-    RESOLVERS(Icons.Rounded.Radar),
-    LOGS(Icons.Rounded.Terminal)
+    RESOLVERS(Icons.Rounded.Radar)
 }
 
-private enum class SubPage { NONE, SETTINGS, SPLIT_TUNNEL }
+private enum class SubPage { NONE, SETTINGS, SPLIT_TUNNEL, LOGS }
 
 class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
@@ -72,7 +70,15 @@ class MainActivity : ComponentActivity() {
         handleDeepLink(intent)
 
         setContent {
-            ReiDnsTheme {
+            val settings by vm.settings.collectAsState()
+            LaunchedEffect(settings.language) {
+                window.decorView.layoutDirection = if (settings.language == AppLanguage.FA) {
+                    View.LAYOUT_DIRECTION_RTL
+                } else {
+                    View.LAYOUT_DIRECTION_LTR
+                }
+            }
+            ReiDnsTheme(language = settings.language) {
                 ReiDnsRoot(vm = vm, activity = this)
             }
         }
@@ -118,12 +124,12 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
     val probing by vm.probing.collectAsState()
     val probeError by vm.probeError.collectAsState()
     val apps by vm.installedApps.collectAsState()
-    val nativeVersion by vm.nativeVersion.collectAsState()
     val selfTest by vm.selfTest.collectAsState()
     val testingHealth by vm.testingHealth.collectAsState()
     val updateState by vm.updateState.collectAsState()
 
     val uiStrings = remember(settings.language) { stringsFor(settings.language) }
+    val uiFont = LocalUiFont.current
     val activeProfile = profiles.firstOrNull { it.id == activeProfileId } ?: profiles.firstOrNull()
 
     val notifLauncher = rememberLauncherForActivityResult(
@@ -157,7 +163,7 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
         }.onSuccess { (name, text) ->
             vm.importResolversFromFile(text, name, replaceExisting = true, autoScan = true)
                 .onSuccess { cnt ->
-                    Toast.makeText(activity, "Loaded $cnt IPs from $name — auto-scanning live pool", Toast.LENGTH_LONG).show()
+                    Toast.makeText(activity, "Loaded $cnt IPs from $name", Toast.LENGTH_LONG).show()
                     tab = Tab.RESOLVERS
                 }
                 .onFailure {
@@ -180,7 +186,7 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
             return
         }
         if (activeProfile == null) {
-            Toast.makeText(activity, "Import a reidns:// profile first", Toast.LENGTH_SHORT).show()
+            Toast.makeText(activity, uiStrings.noServerProfile, Toast.LENGTH_SHORT).show()
             tab = Tab.PROFILES
             return
         }
@@ -198,171 +204,165 @@ private fun ReiDnsRoot(vm: MainViewModel, activity: ComponentActivity) {
         Tab.TUNNEL -> uiStrings.tabTunnel
         Tab.PROFILES -> uiStrings.tabProfiles
         Tab.RESOLVERS -> uiStrings.tabResolvers
-        Tab.LOGS -> uiStrings.tabLogs
     }
 
-    CompositionLocalProvider(
-        LocalLayoutDirection provides if (uiStrings.isRtl) LayoutDirection.Rtl else LayoutDirection.Ltr
-    ) {
-        Scaffold(
-            containerColor = SignalColors.Void,
-            bottomBar = {
-                if (subPage == SubPage.NONE) {
-                    NavigationBar(containerColor = SignalColors.Card) {
-                        Tab.entries.forEach { t ->
-                            val lbl = tabLabel(t)
-                            NavigationBarItem(
-                                selected = tab == t,
-                                onClick = { tab = t },
-                                icon = { Icon(t.icon, contentDescription = lbl) },
-                                label = { Text(lbl, fontSize = 11.sp) },
-                                colors = NavigationBarItemDefaults.colors(
-                                    selectedIconColor = SignalColors.Coffee,
-                                    selectedTextColor = SignalColors.Coffee,
-                                    indicatorColor = SignalColors.CoffeeDim,
-                                    unselectedIconColor = SignalColors.TextMuted,
-                                    unselectedTextColor = SignalColors.TextMuted
-                                )
+    Scaffold(
+        containerColor = SignalColors.Void,
+        bottomBar = {
+            if (subPage == SubPage.NONE) {
+                NavigationBar(containerColor = SignalColors.Card) {
+                    Tab.entries.forEach { t ->
+                        val lbl = tabLabel(t)
+                        NavigationBarItem(
+                            selected = tab == t,
+                            onClick = { tab = t },
+                            icon = { Icon(t.icon, contentDescription = lbl) },
+                            label = { Text(lbl, fontSize = 11.sp, fontFamily = uiFont) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = SignalColors.Coffee,
+                                selectedTextColor = SignalColors.Coffee,
+                                indicatorColor = SignalColors.CoffeeDim,
+                                unselectedIconColor = SignalColors.TextMuted,
+                                unselectedTextColor = SignalColors.TextMuted
                             )
-                        }
+                        )
                     }
                 }
             }
-        ) { innerPadding ->
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                when (subPage) {
-                    SubPage.SETTINGS -> SettingsScreen(
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (subPage) {
+                SubPage.SETTINGS -> SettingsScreen(
+                    settings = settings,
+                    strings = uiStrings,
+                    updateState = updateState,
+                    onUpdate = vm::updateSettings,
+                    onCheckForUpdates = { vm.checkForUpdates(manual = true) },
+                    onOpenUpdateDialog = { showUpdateDialog = true },
+                    onOpenSplitTunnel = {
+                        splitBackTarget = SubPage.SETTINGS
+                        subPage = SubPage.SPLIT_TUNNEL
+                    },
+                    onBack = { subPage = SubPage.NONE }
+                )
+                SubPage.SPLIT_TUNNEL -> SplitTunnelScreen(
+                    settings = settings,
+                    strings = uiStrings,
+                    apps = apps,
+                    connected = telemetry.isConnected || telemetry.isBusy,
+                    onLoadApps = vm::loadInstalledApps,
+                    onUpdate = vm::updateSettings,
+                    onApplyReconnect = vm::reconnectTunnel,
+                    onBack = { subPage = splitBackTarget }
+                )
+                SubPage.LOGS -> LogsScreen(
+                    logs = logs,
+                    strings = uiStrings,
+                    connected = telemetry.isConnected,
+                    selfTest = selfTest,
+                    testingHealth = testingHealth,
+                    onRunHealthCheck = vm::runSelfTest,
+                    onBuildDiagnostics = vm::buildDiagnosticsReport,
+                    onClear = vm::clearLogs,
+                    onBack = { subPage = SubPage.NONE }
+                )
+                SubPage.NONE -> when (tab) {
+                    Tab.TUNNEL -> TunnelScreen(
+                        profile = activeProfile,
+                        resolvers = activeResolvers,
+                        candidateCount = candidateResolvers.size,
+                        candidateSourceName = candidateSourceName,
                         settings = settings,
                         strings = uiStrings,
-                        nativeVersion = nativeVersion,
-                        certSha256 = vm.certSha256,
+                        telemetry = telemetry,
+                        rxHistory = rxHistory,
+                        txHistory = txHistory,
+                        selfTest = selfTest,
+                        testingHealth = testingHealth,
                         updateState = updateState,
-                        onUpdate = vm::updateSettings,
-                        onCheckForUpdates = { vm.checkForUpdates(manual = true) },
+                        onToggleConnect = ::toggleConnect,
+                        onReconnect = vm::reconnectTunnel,
+                        onRunHealthCheck = vm::runSelfTest,
+                        onModeChange = { mode -> vm.updateSettings { it.copy(tunnelMode = mode) } },
+                        onPinResolver = vm::pinResolver,
                         onOpenUpdateDialog = { showUpdateDialog = true },
+                        onDismissUpdateBanner = vm::dismissUpdateBanner,
+                        onOpenSettings = { subPage = SubPage.SETTINGS },
                         onOpenSplitTunnel = {
-                            splitBackTarget = SubPage.SETTINGS
+                            splitBackTarget = SubPage.NONE
                             subPage = SubPage.SPLIT_TUNNEL
                         },
-                        onExportBackup = vm::exportBackup,
-                        onImportBackup = vm::importBackup,
-                        onBack = { subPage = SubPage.NONE }
+                        onOpenProfiles = { tab = Tab.PROFILES },
+                        onOpenResolvers = { tab = Tab.RESOLVERS },
+                        onImportResolversFile = { resolverFilePicker.launch(arrayOf("text/*", "*/*")) },
+                        onOpenLogs = { subPage = SubPage.LOGS }
                     )
-                    SubPage.SPLIT_TUNNEL -> SplitTunnelScreen(
+                    Tab.PROFILES -> ProfilesScreen(
+                        profiles = profiles,
+                        subscriptions = subscriptions,
+                        refreshingSubIds = refreshingSubIds,
+                        activeProfileId = activeProfile?.id,
+                        candidateCount = candidateResolvers.size,
+                        candidateSourceName = candidateSourceName,
+                        strings = uiStrings,
+                        onSelect = vm::selectProfile,
+                        onImportUri = { uri, name -> vm.importUri(uri, name) },
+                        onImportQrImage = { imgUri, cb -> vm.importQrImage(activity, imgUri, cb) },
+                        onAddSubscription = vm::addAndFetchSubscription,
+                        onRefreshSubscription = vm::refreshSubscription,
+                        onDeleteSubscription = { id -> vm.deleteSubscription(id, removeProfiles = true) },
+                        onImportResolversFile = { resolverFilePicker.launch(arrayOf("text/*", "*/*")) },
+                        onDuplicate = vm::duplicateProfile,
+                        onSaveManual = vm::saveProfileManual,
+                        onDelete = vm::deleteProfile
+                    )
+                    Tab.RESOLVERS -> ResolversScreen(
                         settings = settings,
-                        apps = apps,
-                        connected = telemetry.isConnected || telemetry.isBusy,
-                        onLoadApps = vm::loadInstalledApps,
-                        onUpdate = vm::updateSettings,
-                        onApplyReconnect = vm::reconnectTunnel,
-                        onBack = { subPage = splitBackTarget }
+                        strings = uiStrings,
+                        activeResolvers = activeResolvers,
+                        candidateResolvers = candidateResolvers,
+                        candidateSourceName = candidateSourceName,
+                        selectedCarriers = selectedCarriers,
+                        probeResults = probeResults,
+                        probeProgress = probeProgress,
+                        probing = probing,
+                        probeError = probeError,
+                        onToggleCarrier = vm::toggleProbeCarrier,
+                        onToggleActiveResolver = vm::toggleActiveResolver,
+                        onUseTopResolvers = vm::setActiveResolvers,
+                        onApplyVerifiedAndConnect = { results ->
+                            val n = vm.applyVerifiedAndConnect(results)
+                            if (n > 0) tab = Tab.TUNNEL
+                            n
+                        },
+                        onImportFile = { text, name, replace -> vm.importResolversFromFile(text, name, replace, true) },
+                        onApplyPreset = vm::applyResolverPreset,
+                        onAddCandidates = vm::addCandidateResolvers,
+                        onRemoveCandidate = vm::removeCandidateResolver,
+                        onResetCandidates = vm::resetCandidateResolvers,
+                        onAutoDiscoverChange = { v -> vm.updateSettings { it.copy(autoDiscover = v) } },
+                        onClearResults = vm::clearProbeResults,
+                        onStartProbe = vm::runProbeScan,
+                        onCancelProbe = vm::cancelProbe
                     )
-                    SubPage.NONE -> when (tab) {
-                        Tab.TUNNEL -> TunnelScreen(
-                            profile = activeProfile,
-                            resolvers = activeResolvers,
-                            candidateCount = candidateResolvers.size,
-                            candidateSourceName = candidateSourceName,
-                            settings = settings,
-                            strings = uiStrings,
-                            telemetry = telemetry,
-                            rxHistory = rxHistory,
-                            txHistory = txHistory,
-                            selfTest = selfTest,
-                            testingHealth = testingHealth,
-                            updateState = updateState,
-                            onToggleConnect = ::toggleConnect,
-                            onReconnect = vm::reconnectTunnel,
-                            onRunHealthCheck = vm::runSelfTest,
-                            onModeChange = { mode -> vm.updateSettings { it.copy(tunnelMode = mode) } },
-                            onPinResolver = vm::pinResolver,
-                            onOpenUpdateDialog = { showUpdateDialog = true },
-                            onDismissUpdateBanner = vm::dismissUpdateBanner,
-                            onOpenSettings = { subPage = SubPage.SETTINGS },
-                            onOpenSplitTunnel = {
-                                splitBackTarget = SubPage.NONE
-                                subPage = SubPage.SPLIT_TUNNEL
-                            },
-                            onOpenProfiles = { tab = Tab.PROFILES },
-                            onOpenResolvers = { tab = Tab.RESOLVERS },
-                            onImportResolversFile = { resolverFilePicker.launch(arrayOf("text/*", "*/*")) },
-                            onOpenLogs = { tab = Tab.LOGS }
-                        )
-                        Tab.PROFILES -> ProfilesScreen(
-                            profiles = profiles,
-                            subscriptions = subscriptions,
-                            refreshingSubIds = refreshingSubIds,
-                            activeProfileId = activeProfile?.id,
-                            candidateCount = candidateResolvers.size,
-                            candidateSourceName = candidateSourceName,
-                            strings = uiStrings,
-                            onSelect = vm::selectProfile,
-                            onImportUri = { uri, name -> vm.importUri(uri, name) },
-                            onImportQrImage = { imgUri, cb -> vm.importQrImage(activity, imgUri, cb) },
-                            onAddSubscription = vm::addAndFetchSubscription,
-                            onRefreshSubscription = vm::refreshSubscription,
-                            onDeleteSubscription = { id -> vm.deleteSubscription(id, removeProfiles = true) },
-                            onImportResolversFile = { resolverFilePicker.launch(arrayOf("text/*", "*/*")) },
-                            onDuplicate = vm::duplicateProfile,
-                            onSaveManual = vm::saveProfileManual,
-                            onDelete = vm::deleteProfile
-                        )
-                        Tab.RESOLVERS -> ResolversScreen(
-                            settings = settings,
-                            strings = uiStrings,
-                            activeResolvers = activeResolvers,
-                            candidateResolvers = candidateResolvers,
-                            candidateSourceName = candidateSourceName,
-                            selectedCarriers = selectedCarriers,
-                            probeResults = probeResults,
-                            probeProgress = probeProgress,
-                            probing = probing,
-                            probeError = probeError,
-                            onToggleCarrier = vm::toggleProbeCarrier,
-                            onToggleActiveResolver = vm::toggleActiveResolver,
-                            onUseTopResolvers = vm::setActiveResolvers,
-                            onApplyVerifiedAndConnect = { results ->
-                                val n = vm.applyVerifiedAndConnect(results)
-                                if (n > 0) tab = Tab.TUNNEL
-                                n
-                            },
-                            onImportFile = { text, name, replace -> vm.importResolversFromFile(text, name, replace, true) },
-                            onApplyPreset = vm::applyResolverPreset,
-                            onAddCandidates = vm::addCandidateResolvers,
-                            onRemoveCandidate = vm::removeCandidateResolver,
-                            onResetCandidates = vm::resetCandidateResolvers,
-                            onAutoDiscoverChange = { v -> vm.updateSettings { it.copy(autoDiscover = v) } },
-                            onClearResults = vm::clearProbeResults,
-                            onStartProbe = vm::runProbeScan,
-                            onCancelProbe = vm::cancelProbe
-                        )
-                        Tab.LOGS -> LogsScreen(
-                            logs = logs,
-                            strings = uiStrings,
-                            connected = telemetry.isConnected,
-                            selfTest = selfTest,
-                            testingHealth = testingHealth,
-                            onRunHealthCheck = vm::runSelfTest,
-                            onBuildDiagnostics = vm::buildDiagnosticsReport,
-                            onClear = vm::clearLogs
-                        )
-                    }
                 }
             }
         }
+    }
 
-        if (showUpdateDialog && updateState.available != null) {
-            UpdateDialog(
-                state = updateState,
-                onDismiss = { showUpdateDialog = false },
-                onDownloadAndInstall = { cb ->
-                    vm.downloadAndInstallUpdate(activity, cb)
-                }
-            )
-        }
+    if (showUpdateDialog && updateState.available != null) {
+        UpdateDialog(
+            state = updateState,
+            strings = uiStrings,
+            onDismiss = { showUpdateDialog = false },
+            onDownloadAndInstall = { cb ->
+                vm.downloadAndInstallUpdate(activity, cb)
+            }
+        )
     }
 }

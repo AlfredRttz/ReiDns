@@ -32,6 +32,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.reidns.client.ui.theme.LocalIsRtl
+import io.reidns.client.ui.theme.LocalUiMonoFont
 import io.reidns.client.ui.theme.SignalColors
 import kotlin.math.max
 
@@ -62,6 +64,8 @@ fun SignalBadge(
     background: Color = accent.copy(alpha = 0.14f),
     modifier: Modifier = Modifier
 ) {
+    val isRtl = LocalIsRtl.current
+    val font = LocalUiMonoFont.current
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(8.dp),
@@ -73,8 +77,8 @@ fun SignalBadge(
             color = accent,
             fontSize = 10.sp,
             fontWeight = FontWeight.SemiBold,
-            fontFamily = FontFamily.Monospace,
-            letterSpacing = 0.5.sp,
+            fontFamily = font,
+            letterSpacing = if (isRtl) 0.sp else 0.5.sp,
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
         )
     }
@@ -87,6 +91,8 @@ fun MetricCell(
     accent: Color = SignalColors.TextPrimary,
     modifier: Modifier = Modifier
 ) {
+    val isRtl = LocalIsRtl.current
+    val labelFont = LocalUiMonoFont.current
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(12.dp),
@@ -98,18 +104,19 @@ fun MetricCell(
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             Text(
-                text = label.uppercase(),
+                text = if (isRtl) label else label.uppercase(),
                 color = SignalColors.TextMuted,
                 fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                letterSpacing = 0.6.sp
+                fontFamily = labelFont,
+                letterSpacing = if (isRtl) 0.sp else 0.6.sp
             )
             Text(
                 text = value,
                 color = accent,
                 fontSize = 15.sp,
                 fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace
+                fontFamily = labelFont,
+                letterSpacing = 0.sp
             )
         }
     }
@@ -122,6 +129,7 @@ fun SegmentedModeSwitch(
     onSelect: (String) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val font = LocalUiMonoFont.current
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(12.dp),
@@ -148,7 +156,8 @@ fun SegmentedModeSwitch(
                         color = if (selected) SignalColors.Coffee else SignalColors.TextSecondary,
                         fontSize = 12.sp,
                         fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                        fontFamily = FontFamily.Monospace
+                        fontFamily = font,
+                        letterSpacing = 0.sp
                     )
                 }
             }
