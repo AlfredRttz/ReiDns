@@ -56,17 +56,22 @@
 
 ---
 
-## Quick Linux Server Deploy
-1. Point a delegated subdomain to your server IP:
-   - `A   ns1.t1.example.com  ->  <SERVER_IP>`
-   - `NS  t1.example.com      ->  ns1.t1.example.com`
-2. Run the installer:
+## Quick Linux Server Deploy (Interactive TUI)
+Run the one-command installer — it launches an interactive **TUI control panel** (auto-detects public IP, configures `systemd-resolved` + firewall, verifies SHA-256, enables optional 256-bit PQ-PSK, prints DNS records + `reidns://` URI + QR):
 ```bash
-curl -fsSL https://raw.githubusercontent.com/AlfredRttz/ReiDns/main/deploy/install.sh | sudo bash -s -- --domain t1.example.com --ipv4 <SERVER_IP>
+curl -fsSL https://raw.githubusercontent.com/AlfredRttz/ReiDns/main/deploy/install.sh | sudo bash
 ```
-3. Optional — enable 256-bit Post-Quantum PSK:
+After installation, re-open the TUI menu anytime with:
 ```bash
-reidns-server init --domain t1.example.com --ipv4 <SERVER_IP> --psk
+sudo reidns
+```
+Point the delegated subdomain shown in the menu to your server IP:
+- `A   ns1.t1.example.com  ->  <SERVER_IP>`
+- `NS  t1.example.com      ->  ns1.t1.example.com`
+
+Non-interactive automation mode is also supported:
+```bash
+curl -fsSL https://raw.githubusercontent.com/AlfredRttz/ReiDns/main/deploy/install.sh | sudo bash -s -- --domain t1.example.com --ipv4 <SERVER_IP> --psk
 ```
 
 ## Quick Client CLI Usage
