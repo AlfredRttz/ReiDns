@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/AlfredRttz/ReiDns/releases/latest">Latest Release</a> ·
+  <a href="https://github.com/AlfredRttz/ReiDns/releases/latest">Latest Release (v0.1.0)</a> ·
   <a href="#cryptography-v2">Crypto v2</a> ·
   <a href="#android-client">Android App</a> ·
   <a href="#quick-linux-server-deploy">Server Deploy</a>
@@ -20,28 +20,30 @@
 
 ---
 
-## Highlights (`v0.8.0`)
+## Highlights (`v0.1.0`)
 
 ### Cryptography v2
 - **Full-Transcript Ed25519 Authentication:** Binds server Ed25519 public key, ephemeral X25519 keys, client/server nonces, negotiated MTU/flags (`COMPRESS`, `FEC`, `EXT_WINDOW`, `CRYPTO_V2`, `PSK`), and PSK commitment into a single BLAKE3 transcript hash (immune to MITM parameter/flag downgrade & unknown-key-share attacks).
-- **Forward-Secret Epoch Key Ratcheting:** One-way BLAKE3 hash-chain automatically rotates symmetric ChaCha20-Poly1305 keys every **65,536 packets**, immediately zeroizing retired chain keys in RAM while keeping a 2-epoch window for out-of-order packets (and refusing to mutate ratchet state before Poly1305 verifies).
+- **Forward-Secret Epoch Key Ratcheting:** One-way BLAKE3 hash-chain automatically rotates symmetric ChaCha20-Poly1305 keys every **65,536 packets**, immediately zeroizing retired chain keys in RAM while keeping a 2-epoch window for out-of-order packets (never mutating ratchet state before Poly1305 verifies).
 - **RFC 8446-Style Per-Direction Nonce Salts:** Random 96-bit derived salts XORed per direction and sequence number.
 - **Optional 256-bit Post-Quantum Pre-Shared Key (`?psk=`):** Mixed directly into BLAKE3 master secret derivation for **128-bit Grover post-quantum confidentiality** against Harvest-Now-Decrypt-Later — plus constant-time 4-byte keyed BLAKE3 `Hello` MAC verification inside `client_nonce` (**0 extra wire bytes**, fits QNAME=101) to reject active scanners before session allocation.
-- **Backward Compatible:** Negotiated via `FLAG_CRYPTO_V2` (`0x08`) and `FLAG_PSK` (`0x10`) with clean `v0.7` interoperability when PSK is not required.
+- **Backward Compatible:** Negotiated via `FLAG_CRYPTO_V2` (`0x08`) and `FLAG_PSK` (`0x10`).
 
 ### Hyper-Turbo Transport Engine
 - **Zero-Allocation Hot Path:** Cached per-epoch `ChaCha20Poly1305` cipher with in-place AEAD (`encrypt_in_place_detached` / `decrypt_in_place_detached`), thread-local reusable LZ4 super-packer scratch buffers (`6 KiB` UL / `16 KiB` UDP DL / `20 KiB` TCP/53 DL), and stack-allocated Base36 limb encoding/decoding.
-- **Fixed Bulk-MTU Adaptive Cauchy Reed-Solomon FEC:** Reserves 10B ONLY when measured loss `>= 2.5%` (zero overhead on clean links) with calibrated unbiased loss EWMA so full-MTU downloads & uploads recover packet drops in **0 RTT**.
-- **Multi-AIMD Parallel Striping:** Weighted least-loaded striping across all verified resolvers (`cwnd 32–128/node` in Turbo), 8-socket UDP source-port dispersion, `SO_REUSEPORT` lock-free server workers (64-packet inline drain batch), RFC 8985 RACK + TLP, `12 KiB` RFC 7766 pipelined TCP/53 fallback, and Interactive QoS (`prio_ring`).
+- **Adaptive Cauchy Reed-Solomon FEC:** Reserves 10 bytes only when measured loss `>= 2.5%` (zero overhead on clean links) so full-MTU transfers recover packet drops in **0 RTT**.
+- **Multi-AIMD Parallel Striping:** Weighted least-loaded striping across all verified resolvers (`cwnd 32–128/node` in Turbo, `pipeline = 256`, `EDNS = 1400`), 8-socket UDP source-port dispersion, `SO_REUSEPORT` lock-free server workers (64-packet inline drain batch), RFC 8985 RACK + TLP, `12 KiB` RFC 7766 pipelined TCP/53 fallback, and Interactive QoS (`prio_ring`).
 - **Userspace `smoltcp` TUN Stack:** Zero-sleep `eventfd` wakeup, RX checksum offload, `512 KiB` TCP windows, DNS-over-Tunnel with TTL cache, and instant QUIC UDP/443 fallback.
 
 ### Android Client (`io.reidns.client`)
-- **Direct In-App GitHub Auto-Updater:** Automatically checks GitHub Releases, selects the matching ABI APK (`arm64-v8a`, `armeabi-v7a`, or `universal`), streams download with live progress, verifies **SHA-256** against `SHA256SUMS.txt`, and installs directly inside the app.
-- **Dual Mode:** Full-device **VPN TUN** (`VpnService.protect` + self-bypass guard) and **Local Proxy** (SOCKS5 + HTTP).
+- **Clean 3-Tab Interface:** Streamlined navigation across **Tunnel**, **Profiles**, and **Resolvers** with adaptive ReiDns branding and on-demand error logs.
+- **Full Bilingual Support (English / فارسی):** True **RTL** layout mirroring with bundled **Vazirmatn** fonts (`Regular`, `Medium`, `SemiBold`, `Bold`) and LTR-preserved numeric/IP/URI inputs.
+- **Direct In-App GitHub Auto-Updater:** Automatically checks GitHub Releases, selects the matching ABI APK (`arm64-v8a`, `armeabi-v7a`, or `universal`), streams download with progress bar, verifies **SHA-256** against `SHA256SUMS.txt`, and installs directly inside the app.
+- **Dual Mode:** System-wide **VPN TUN** (`VpnService.protect` + self-bypass guard) and **Local Proxy** (SOCKS5 + HTTP).
 - **Persistent Subscriptions & Offline QR:** Save HTTPS subscriptions with 1-tap refresh, generate/share QR codes for any `reidns://` profile, and import QR codes offline from gallery photos.
-- **Resolver Lab & Presets:** Parallel multi-carrier scanner with full Ed25519 handshake + QNAME verification, `.txt` bulk import (up to 5,000+ IPs), and curated presets (Global Anycast, Privacy DNS, Regional/Iran).
-- **Live Telemetry & Readiness:** Step-by-step connection progress bar, active Crypto Suite & ratchet epoch badges, dual TX/RX sparkline, live pool node pinning, DNS + HTTP self-test, and sanitized Diagnostics Bundle export.
-- **Per-App Split Tunneling, Traffic Profiles (`Turbo` / `Balanced` / `Low`), `Iran-Safe` Mode, & Bilingual UI (`English` / `فارسی` RTL).**
+- **Resolver Lab & Presets:** Parallel multi-carrier scanner with full Ed25519 handshake + QNAME verification, `.txt` bulk import (up to 5,000+ IPs), and curated presets (Global Anycast, Privacy DNS, Regional / Iran).
+- **Live Telemetry & Controls:** Step-by-step connection readiness bar, active Crypto Suite & ratchet epoch badges, dual TX/RX sparkline, live pool node pinning, DNS + HTTP health check, per-app **Split Tunneling**, **Traffic Profiles** (`Turbo` / `Balanced` / `Low Data`), and **Iran-Safe** mode.
+- **Creator Attribution:** Minimal Settings creator card with direct **GitHub developer** link.
 
 ---
 

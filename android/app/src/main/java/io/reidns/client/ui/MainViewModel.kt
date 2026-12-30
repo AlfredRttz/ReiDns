@@ -117,7 +117,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
 
     private val _nativeVersion = MutableStateFlow(
-        if (ReiDnsNative.loaded) runCatching { ReiDnsNative.nativeVersion() }.getOrDefault("0.8.0")
+        if (ReiDnsNative.loaded) runCatching { ReiDnsNative.nativeVersion() }.getOrDefault("0.1.0")
         else "unavailable"
     )
     val nativeVersion: StateFlow<String> = _nativeVersion.asStateFlow()
