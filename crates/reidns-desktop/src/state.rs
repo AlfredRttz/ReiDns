@@ -1,3 +1,4 @@
+use crate::sysproxy::discover_system_dns;
 use reidns::{parse_uri_summary, ClientConfig};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -8,6 +9,12 @@ pub const GLOBAL_PRESET_RESOLVERS: &[&str] = &[
     "1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9", "149.112.112.112",
     "94.140.14.14", "94.140.15.15", "208.67.222.222", "208.67.220.220",
     "185.228.168.9", "76.76.2.0", "64.6.64.6", "84.200.69.80",
+];
+
+pub const PRIVACY_PRESET_RESOLVERS: &[&str] = &[
+    "9.9.9.9", "149.112.112.112", "94.140.14.14", "94.140.15.15",
+    "194.242.2.2", "194.242.2.3", "45.90.28.0", "45.90.30.0",
+    "84.200.69.80", "84.200.70.40", "185.228.168.168", "76.76.2.0",
 ];
 
 pub const IRAN_PRESET_RESOLVERS: &[&str] = &[
@@ -27,6 +34,19 @@ pub enum AppLanguage {
 impl Default for AppLanguage {
     fn default() -> Self {
         Self::En
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopTunnelMode {
+    SystemProxy,
+    LocalProxy,
+}
+
+impl Default for DesktopTunnelMode {
+    fn default() -> Self {
+        Self::SystemProxy
     }
 }
 
@@ -60,11 +80,13 @@ pub struct Subscription {
 #[serde(default)]
 pub struct AppSettings {
     pub language: AppLanguage,
+    pub tunnel_mode: DesktopTunnelMode,
     pub socks_port: u16,
     pub http_port: u16,
     pub traffic_profile: String,
     pub iran_safe: bool,
     pub auto_discover: bool,
+    pub auto_reconnect: bool,
     pub carrier_override: String,
     pub tcp_dns: bool,
     pub enable_fec: bool,
@@ -80,11 +102,13 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             language: AppLanguage::En,
+            tunnel_mode: DesktopTunnelMode::SystemProxy,
             socks_port: 10808,
             http_port: 10809,
             traffic_profile: "turbo".into(),
             iran_safe: false,
             auto_discover: true,
+            auto_reconnect: true,
             carrier_override: "auto".into(),
             tcp_dns: false,
             enable_fec: true,
@@ -106,6 +130,8 @@ pub struct DesktopState {
     pub subscriptions: Vec<Subscription>,
     pub active_resolvers: Vec<String>,
     pub candidate_resolvers: Vec<String>,
+    pub candidate_source_name: String,
+    pub cached_resolvers: Vec<String>,
     pub selected_carriers: Vec<String>,
     pub settings: AppSettings,
     pub dismissed_update_tag: Option<String>,
@@ -119,6 +145,8 @@ impl Default for DesktopState {
             subscriptions: Vec::new(),
             active_resolvers: vec!["1.1.1.1".into(), "8.8.8.8".into()],
             candidate_resolvers: GLOBAL_PRESET_RESOLVERS.iter().map(|s| (*s).to_string()).collect(),
+            candidate_source_name: "Global Anycast".into(),
+            cached_resolvers: Vec::new(),
             selected_carriers: vec!["txt".into(), "null".into(), "svcb".into(), "https".into()],
             settings: AppSettings::default(),
             dismissed_update_tag: None,
@@ -146,7 +174,13 @@ impl DesktopState {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(st) = serde_json::from_str::<Self>(&raw) {
+            if let Ok(mut st) = serde_json::from_str::<Self>(&raw) {
+                st.active_resolvers = dedup_normalized(&st.active_resolvers);
+                st.candidate_resolvers = dedup_normalized(&st.candidate_resolvers);
+                st.cached_resolvers = dedup_normalized(&st.cached_resolvers);
+                if st.active_resolvers.is_empty() {
+                    st.active_resolvers = vec!["1.1.1.1".into(), "8.8.8.8".into()];
+                }
                 return st;
             }
         }
@@ -172,6 +206,16 @@ impl DesktopState {
         self.profiles.first()
     }
 
+    pub fn remember_verified_resolver(&mut self, addr: &str) {
+        let norm = normalize_resolver(addr);
+        if norm.is_empty() {
+            return;
+        }
+        self.cached_resolvers.retain(|x| normalize_resolver(x) != norm);
+        self.cached_resolvers.insert(0, norm);
+        self.cached_resolvers.truncate(24);
+    }
+
     pub fn build_client_config(&self, uri: &str) -> ClientConfig {
         let carrier = if self.settings.carrier_override == "auto" {
             String::new()
@@ -192,8 +236,11 @@ impl DesktopState {
             uri: uri.to_string(),
             resolvers: self.active_resolvers.clone(),
             candidate_resolvers: self.candidate_resolvers.clone(),
+            system_dns: discover_system_dns(),
+            cached_resolvers: self.cached_resolvers.clone(),
             iran_safe: self.settings.iran_safe,
             auto_discover: self.settings.auto_discover,
+            auto_reconnect: self.settings.auto_reconnect,
             carrier,
             traffic_profile: self.settings.traffic_profile.clone(),
             pipeline: self.settings.pipeline,
@@ -210,6 +257,27 @@ impl DesktopState {
     }
 }
 
+pub fn normalize_resolver(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(stripped) = t.strip_suffix(":53") {
+        if !stripped.contains(':') {
+            return stripped.to_string();
+        }
+    }
+    t.to_string()
+}
+
+pub fn dedup_normalized(list: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in list {
+        let n = normalize_resolver(item);
+        if !n.is_empty() && !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -218,7 +286,10 @@ pub fn now_ms() -> u64 {
 }
 
 pub fn new_id(prefix: &str) -> String {
-    format!("{prefix}-{}", now_ms())
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-{}-{seq}", now_ms())
 }
 
 pub fn parse_ip_lines(text: &str) -> Vec<String> {
@@ -226,9 +297,9 @@ pub fn parse_ip_lines(text: &str) -> Vec<String> {
     for line in text.lines() {
         let cleaned = line.split('#').next().unwrap_or("").trim();
         for tok in cleaned.split(|c: char| c.is_whitespace() || c == ',' || c == ';') {
-            let t = tok.trim();
-            if !t.is_empty() && reidns::parse_resolver_addr(t).is_ok() && !out.iter().any(|x| x == t) {
-                out.push(t.to_string());
+            let t = normalize_resolver(tok);
+            if !t.is_empty() && reidns::parse_resolver_addr(&t).is_ok() && !out.contains(&t) {
+                out.push(t);
             }
         }
     }

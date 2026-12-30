@@ -92,7 +92,7 @@ cargo check -p reidns-client --lib --features android
 
 GitHub Actions automatically builds and publishes:
 - Android APKs: `ReiDns-arm64-v8a.apk`, `ReiDns-armeabi-v7a.apk`, `ReiDns-universal.apk`
-- Desktop GUI (Windows & Linux): `reidns-desktop-windows-x86_64.exe`, `reidns-desktop-linux-x86_64`, `reidns-desktop-linux-x86_64.tar.gz`, `reidns-desktop_0.1.0_amd64.deb`
+- Desktop GUI (Windows, Arch & Linux): `reidns-desktop-windows-x86_64.exe`, `reidns-desktop-0.1.0-1-x86_64.pkg.tar.zst` (Arch Linux: `sudo pacman -U ...`), `reidns-desktop_0.1.0_amd64.deb` (Debian/Ubuntu), `reidns-desktop-linux-x86_64.tar.gz`, `reidns-desktop-linux-x86_64`
 - Linux static musl CLI/Server: `reidns-server`, `reidns-client`, `reidns-bench` (`x86_64` & `aarch64`)
 - Windows static CRT CLI: `reidns-client-windows-x86_64.exe`
 - `SHA256SUMS.txt`

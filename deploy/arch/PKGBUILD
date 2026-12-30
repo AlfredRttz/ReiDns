@@ -1,0 +1,30 @@
+# Maintainer: AlfredRttz <https://github.com/AlfredRttz/ReiDns>
+pkgname=reidns-desktop
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='ReiDns Desktop GUI & CLI encrypted DNS tunnel client (Espresso UI, EN/FA RTL, QR, Resolver Lab)'
+arch=('x86_64')
+url='https://github.com/AlfredRttz/ReiDns'
+license=('GPL-3.0-only')
+depends=('glibc' 'libglvnd' 'libxkbcommon' 'libx11' 'wayland')
+optdepends=(
+    'xdg-desktop-portal: native file picker dialogs'
+    'gsettings-desktop-schemas: automatic GNOME/GTK system proxy toggle'
+)
+options=('!debug' '!strip')
+source=(
+    "reidns-desktop-linux-x86_64"
+    "reidns-client-linux-x86_64"
+    "reidns.desktop"
+    "reidns.png"
+    "LICENSE"
+)
+sha256sums=('SKIP' 'SKIP' 'SKIP' 'SKIP' 'SKIP')
+
+package() {
+    install -Dm755 "$srcdir/reidns-desktop-linux-x86_64" "$pkgdir/usr/bin/reidns-desktop"
+    install -Dm755 "$srcdir/reidns-client-linux-x86_64" "$pkgdir/usr/bin/reidns-client"
+    install -Dm644 "$srcdir/reidns.desktop" "$pkgdir/usr/share/applications/reidns.desktop"
+    install -Dm644 "$srcdir/reidns.png" "$pkgdir/usr/share/icons/hicolor/256x256/apps/reidns.png"
+    install -Dm644 "$srcdir/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

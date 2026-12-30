@@ -186,11 +186,71 @@ jobs:
           Description: ReiDns Desktop GUI Client (Espresso UI, EN/FA RTL, Profiles, Resolver Lab)
           EOF
           dpkg-deb --build --root-owner-group "$DEB" "dist-desktop-linux/reidns-desktop_${VER}_amd64.deb"
+          ldd dist-desktop-linux/reidns-desktop-linux-x86_64 || true
           ls -lh dist-desktop-linux/
       - uses: actions/upload-artifact@v4
         with:
           name: reidns-desktop-linux
           path: dist-desktop-linux/*
+          retention-days: 30
+
+  build-desktop-arch:
+    name: Build Arch Linux Desktop Package (.pkg.tar.zst)
+    runs-on: ubuntu-latest
+    needs: [build-linux, build-desktop-linux]
+    container:
+      image: archlinux:base-devel
+    steps:
+      - name: Install Arch runtime libs and zstd
+        run: pacman -Syu --noconfirm zstd libglvnd libxkbcommon libx11 wayland
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: reidns-desktop-linux
+          path: stage-desktop
+      - uses: actions/download-artifact@v4
+        with:
+          name: reidns-linux
+          path: stage-cli
+      - name: Verify Arch dynamic linkage and build .pkg.tar.zst
+        run: |
+          set -euo pipefail
+          VER=$(grep '^version =' Cargo.toml | head -n1 | cut -d'"' -f2)
+          # Verify zero missing shared libraries on native Arch Linux
+          ldd stage-desktop/reidns-desktop-linux-x86_64
+          if ldd stage-desktop/reidns-desktop-linux-x86_64 | grep -q "not found"; then
+            echo "::error::Missing shared library on Arch Linux!"
+            exit 1
+          fi
+          useradd -m builder
+          WORK=/tmp/archpkg
+          rm -rf "$WORK" dist-desktop-arch
+          mkdir -p "$WORK" dist-desktop-arch
+          cp deploy/arch/PKGBUILD "$WORK/PKGBUILD"
+          sed -i "s/^pkgver=.*/pkgver=${VER}/" "$WORK/PKGBUILD"
+          cp stage-desktop/reidns-desktop-linux-x86_64 "$WORK/"
+          cp stage-cli/reidns-client-linux-x86_64 "$WORK/"
+          cp android/app/src/main/res/drawable-nodpi/reidns_logo_mark.png "$WORK/reidns.png"
+          cp LICENSE "$WORK/LICENSE"
+          cat > "$WORK/reidns.desktop" <<'EOF'
+          [Desktop Entry]
+          Name=ReiDns
+          Comment=High-speed encrypted DNS tunnel client
+          Exec=reidns-desktop
+          Icon=reidns
+          Terminal=false
+          Type=Application
+          Categories=Network;Utility;
+          EOF
+          chown -R builder:builder "$WORK"
+          su - builder -c "cd $WORK && makepkg -f --skipinteg"
+          cp "$WORK"/reidns-desktop-*.pkg.tar.zst dist-desktop-arch/
+          ls -lh dist-desktop-arch/
+          tar -tf dist-desktop-arch/reidns-desktop-*.pkg.tar.zst
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reidns-desktop-arch
+          path: dist-desktop-arch/*
           retention-days: 30
 
   build-desktop-windows:
@@ -331,7 +391,7 @@ jobs:
   release:
     name: Publish Multi-Platform Release
     runs-on: ubuntu-latest
-    needs: [build-linux, build-windows, build-android-apk, build-desktop-linux, build-desktop-windows]
+    needs: [build-linux, build-windows, build-android-apk, build-desktop-linux, build-desktop-arch, build-desktop-windows]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
@@ -345,6 +405,10 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: reidns-desktop-linux
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: reidns-desktop-arch
           path: dist
       - uses: actions/download-artifact@v4
         with:
