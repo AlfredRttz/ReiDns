@@ -3,14 +3,15 @@ use reidns_proto::arq::{RecvTracker, SendTracker, StreamReassembler};
 use reidns_proto::codec::max_upstream_payload;
 use reidns_proto::config::ClientUri;
 use reidns_proto::crypto::{
-    aead_open, aead_seal, derive_session_keys, generate_x25519_keypair, parse_server_pubkey,
-    verify_handshake, ReplayWindow, AEAD_TAG_LEN,
+    derive_session_keys, derive_session_keys_v2, generate_x25519_keypair, parse_server_pubkey,
+    stamp_hello_psk_nonce, verify_handshake, verify_handshake_v2, HandshakeParamsV2, ReplayWindow,
+    SessionCipher, AEAD_TAG_LEN,
 };
 use reidns_proto::fec::FecDecoder;
 use reidns_proto::frame::{
     decode_subframes, encode_data_header, encode_subframes, parse_data_header, DataPlaintext,
-    Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS, FLAG_EXT_WINDOW, FLAG_FEC,
-    INNER_HDR_LEN, OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
+    Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS, FLAG_CRYPTO_V2, FLAG_EXT_WINDOW,
+    FLAG_FEC, FLAG_PSK, INNER_HDR_LEN, OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
 };
 use reidns_proto::wire::{build_query, parse_data_response, parse_data_response_verified, Carrier};
 use std::collections::HashMap;
@@ -80,14 +81,21 @@ async fn run_carrier_bench(
         sid = 1;
     }
     let (cli_sec, cli_pub) = generate_x25519_keypair();
-    let mut cli_nonce = [0u8; 8];
-    OsRng.fill_bytes(&mut cli_nonce);
+    let mut hflags = FLAG_COMPRESS | FLAG_FEC | FLAG_EXT_WINDOW | FLAG_CRYPTO_V2;
+    let cli_nonce = if let Some(ref psk) = uri.psk {
+        hflags |= FLAG_PSK;
+        stamp_hello_psk_nonce(psk, sid, &cli_pub, 1232, hflags)
+    } else {
+        let mut n = [0u8; 8];
+        OsRng.fill_bytes(&mut n);
+        n
+    };
     let hello = Hello {
         session_id: sid,
         client_ephem: cli_pub,
         client_nonce: cli_nonce,
         max_down: 1232,
-        flags: FLAG_COMPRESS | FLAG_FEC | FLAG_EXT_WINDOW,
+        flags: hflags,
     };
 
     // Handshake with retry
@@ -111,26 +119,52 @@ async fn run_carrier_bench(
         qid = qid.wrapping_add(1);
     }
     let ack = ack_opt.ok_or_else(|| format!("handshake failed for carrier {}", carrier.as_str()))?;
-    verify_handshake(
-        &server_pub,
-        &ack.signature,
-        sid,
-        &cli_pub,
-        &ack.server_ephem,
-        &cli_nonce,
-        &ack.server_nonce,
-    )
-    .map_err(|e| e.to_string())?;
-    let keys = derive_session_keys(
-        &cli_sec,
-        &ack.server_ephem,
-        sid,
-        &cli_pub,
-        &ack.server_ephem,
-        &cli_nonce,
-        &ack.server_nonce,
-    )
-    .map_err(|e| e.to_string())?;
+    let is_v2 = ack.flags & FLAG_CRYPTO_V2 != 0;
+    if uri.psk.is_some() && (!is_v2 || (ack.flags & FLAG_PSK == 0)) {
+        return Err("server did not negotiate v2+PSK".into());
+    }
+    let cipher = if is_v2 {
+        let params = HandshakeParamsV2 {
+            server_pubkey: &uri.pubkey,
+            session_id: sid,
+            client_ephem: &cli_pub,
+            server_ephem: &ack.server_ephem,
+            client_nonce: &cli_nonce,
+            server_nonce: &ack.server_nonce,
+            hello_max_down: hello.max_down,
+            hello_flags: hello.flags,
+            ack_max_up: ack.max_up,
+            ack_max_down: ack.max_down,
+            ack_flags: ack.flags,
+            psk: uri.psk.as_ref(),
+        };
+        verify_handshake_v2(&server_pub, &ack.signature, &params).map_err(|e| e.to_string())?;
+        let kv2 = derive_session_keys_v2(&cli_sec, &ack.server_ephem, &params)
+            .map_err(|e| e.to_string())?;
+        SessionCipher::from_v2(&kv2)
+    } else {
+        verify_handshake(
+            &server_pub,
+            &ack.signature,
+            sid,
+            &cli_pub,
+            &ack.server_ephem,
+            &cli_nonce,
+            &ack.server_nonce,
+        )
+        .map_err(|e| e.to_string())?;
+        let keys = derive_session_keys(
+            &cli_sec,
+            &ack.server_ephem,
+            sid,
+            &cli_pub,
+            &ack.server_ephem,
+            &cli_nonce,
+            &ack.server_nonce,
+        )
+        .map_err(|e| e.to_string())?;
+        SessionCipher::from_v1(&keys)
+    };
     let allow_compress = ack.flags & FLAG_COMPRESS != 0;
     let allow_fec = ack.flags & FLAG_FEC != 0;
     let ext_window = ack.flags & FLAG_EXT_WINDOW != 0;
@@ -194,7 +228,9 @@ async fn run_carrier_bench(
             } else if let Some(parity) = send_arq.pop_fec_parity(max_up_body) {
                 encode_subframes(&[parity])
             } else if up_offset < total_bytes && send_arq.can_send(max_rwnd as u16) {
-                let take = (total_bytes - up_offset).min(chunk_cap);
+                let fec_res = if allow_fec { send_arq.fec_reserve_bytes() } else { 0 };
+                let eff_chunk = chunk_cap.saturating_sub(fec_res).max(8);
+                let take = (total_bytes - up_offset).min(eff_chunk);
                 let data = payload[up_offset..up_offset + take].to_vec();
                 let off = up_offset as u32;
                 up_offset += take;
@@ -241,17 +277,16 @@ async fn run_carrier_bench(
                 body,
             };
             let pt_wire = pt.encode(allow_compress);
-            let ct = aead_seal(&keys.c2s, true, seq, &hdr, &pt_wire).map_err(|e| e.to_string())?;
-            let mut pkt = Vec::with_capacity(hdr.len() + ct.len());
-            pkt.extend_from_slice(&hdr);
-            pkt.extend_from_slice(&ct);
+            let mut pkt = cipher
+                .c2s
+                .seal_packet(seq, &hdr, &pt_wire)
+                .map_err(|e| e.to_string())?;
             if pkt.len() > max_up {
-                // Compression/tag pushed slightly over; skip compressing next time by breaking gracefully.
                 let pt_raw = pt.encode(false);
-                let ct2 = aead_seal(&keys.c2s, true, seq, &hdr, &pt_raw).map_err(|e| e.to_string())?;
-                pkt.clear();
-                pkt.extend_from_slice(&hdr);
-                pkt.extend_from_slice(&ct2);
+                pkt = cipher
+                    .c2s
+                    .seal_packet(seq, &hdr, &pt_raw)
+                    .map_err(|e| e.to_string())?;
             }
             qid = qid.wrapping_add(1);
             if qid == 0 {
@@ -280,9 +315,7 @@ async fn run_carrier_bench(
                 if let Ok(raw) = parse_data_response_verified(&buf[..n], rid, None, enc, ext_window) {
                     if let Ok((pt_type, rsid, rseq)) = parse_data_header(&raw) {
                         if pt_type == PKT_DATA && rsid == sid && replay.would_accept(rseq) {
-                            if let Ok(pt_bytes) = aead_open(
-                                &keys.s2c,
-                                false,
+                            if let Ok(pt_bytes) = cipher.s2c.open_packet(
                                 rseq,
                                 &raw[..OUTER_DATA_HDR_LEN],
                                 &raw[OUTER_DATA_HDR_LEN..],
@@ -377,10 +410,7 @@ async fn run_carrier_bench(
         rwnd: 48,
         body: Vec::new(),
     };
-    if let Ok(ct) = aead_seal(&keys.c2s, true, seq, &hdr, &pt.encode(false)) {
-        let mut pkt = Vec::with_capacity(hdr.len() + ct.len());
-        pkt.extend_from_slice(&hdr);
-        pkt.extend_from_slice(&ct);
+    if let Ok(pkt) = cipher.c2s.seal_packet(seq, &hdr, &pt.encode(false)) {
         if let Ok(q) = build_query(qid.wrapping_add(1), domain, &pkt, carrier, enc, 1232, false) {
             let _ = sock.send_to(&q, server_addr).await;
         }

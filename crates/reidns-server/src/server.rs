@@ -20,6 +20,7 @@ use tokio::sync::{oneshot, Semaphore};
 pub struct ServerState {
     pub cfg: Arc<ServerConfig>,
     pub identity: SigningKey,
+    pub psk: Option<[u8; 32]>,
     pub sessions: RwLock<HashMap<u32, Arc<Session>>>,
     pub stats: Arc<ServerStats>,
 }
@@ -42,9 +43,11 @@ enum DnsPacketAction {
 
 impl ServerState {
     pub fn new(cfg: ServerConfig, identity: SigningKey) -> Arc<Self> {
+        let psk = cfg.psk_bytes().ok().flatten();
         Arc::new(Self {
             cfg: Arc::new(cfg),
             identity,
+            psk,
             sessions: RwLock::new(HashMap::new()),
             stats: Arc::new(ServerStats::default()),
         })
@@ -140,12 +143,15 @@ impl ServerState {
                 let mut reply = Vec::with_capacity(8);
                 reply.push(payload[0]);
                 reply.extend_from_slice(&(self.cfg.max_udp_payload).to_be_bytes());
-                let mut flags = 0u8;
+                let mut flags = 0x08u8; // FLAG_CRYPTO_V2 supported
                 if self.cfg.enable_compression {
                     flags |= 0x01;
                 }
                 if self.cfg.enable_fec {
                     flags |= 0x02;
+                }
+                if self.psk.is_some() {
+                    flags |= 0x10;
                 }
                 reply.push(flags);
                 let tag = blake3::hash(self.identity.verifying_key().as_bytes());
@@ -228,11 +234,12 @@ impl ServerState {
                     &hello,
                     &payload,
                     &self.identity,
+                    self.psk.as_ref(),
                     Arc::clone(&self.cfg),
                     Arc::clone(&self.stats),
                 ) else {
                     self.stats.dropped_bad.fetch_add(1, Ordering::Relaxed);
-                    return DnsPacketAction::Reply(build_error_response(&query, RCODE_FORMERR));
+                    return DnsPacketAction::Reply(build_error_response(&query, RCODE_REFUSED));
                 };
                 let ack = sess.hello_ack();
                 self.sessions
@@ -455,7 +462,7 @@ async fn run_udp_worker(state: Arc<ServerState>, sock: Arc<UdpSocket>) {
                 DnsPacketAction::Drop => {}
             }
             drained += 1;
-            if drained >= 32 {
+            if drained >= 64 {
                 break;
             }
             match sock.try_recv_from(&mut buf) {

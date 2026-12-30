@@ -359,6 +359,8 @@ pub struct UriSummary {
     pub carrier: String,
     pub encoding: String,
     pub mode: String,
+    pub has_psk: bool,
+    pub psk_b64: String,
 }
 
 pub fn parse_uri_summary(raw: &str) -> UriSummary {
@@ -372,6 +374,7 @@ pub fn parse_uri_summary(raw: &str) -> UriSummary {
                 .take(4)
                 .map(|b| format!("{b:02x}"))
                 .collect::<String>();
+            let psk_b64 = u.psk.map(|p| URL_SAFE_NO_PAD.encode(p)).unwrap_or_default();
             UriSummary {
                 valid: true,
                 error: None,
@@ -381,6 +384,8 @@ pub fn parse_uri_summary(raw: &str) -> UriSummary {
                 carrier: u.carrier.map(Carrier::as_str).unwrap_or("auto").into(),
                 encoding: u.encoding.as_str().into(),
                 mode: u.mode,
+                has_psk: u.psk.is_some(),
+                psk_b64,
             }
         }
         Err(e) => UriSummary {
@@ -392,6 +397,8 @@ pub fn parse_uri_summary(raw: &str) -> UriSummary {
             carrier: "auto".into(),
             encoding: "base36".into(),
             mode: "speed".into(),
+            has_psk: false,
+            psk_b64: String::new(),
         },
     }
 }
@@ -406,6 +413,8 @@ pub struct BuildUriInput {
     pub encoding: String,
     #[serde(default = "default_speed")]
     pub mode: String,
+    #[serde(default)]
+    pub psk_b64: String,
 }
 
 fn default_auto() -> String {
@@ -449,12 +458,24 @@ pub fn build_uri_from_input(inp: &BuildUriInput) -> Result<String, String> {
     } else {
         "speed".to_string()
     };
+    let psk = if inp.psk_b64.trim().is_empty() {
+        None
+    } else {
+        let dec = URL_SAFE_NO_PAD
+            .decode(inp.psk_b64.trim())
+            .map_err(|_| "invalid base64url PSK".to_string())?;
+        let arr: [u8; 32] = dec
+            .try_into()
+            .map_err(|_| "PSK must decode to 32 bytes".to_string())?;
+        Some(arr)
+    };
     Ok(ClientUri {
         pubkey,
         domains,
         carrier,
         encoding,
         mode,
+        psk,
     }
     .to_uri())
 }

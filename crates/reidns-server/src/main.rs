@@ -2,8 +2,10 @@ mod config;
 mod server;
 mod session;
 
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use crate::config::{write_new_identity_key, ServerConfig};
 use crate::server::{run_server, ServerState};
+use reidns_proto::crypto::generate_psk;
 use std::env;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -13,11 +15,12 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn print_help() {
     println!(
-        "ReiDns Server v{VERSION} — High-speed DNS tunnel server (Rust, zero-bloat)\n\n\
+        "ReiDns Server v{VERSION} — High-speed DNS tunnel server (Rust, Crypto v2 + PQ-PSK)\n\n\
          Usage:\n\
-           reidns-server init --domain <t.example.com> [--listen 0.0.0.0:53] [--config /etc/reidns/server.toml] [--key /etc/reidns/server.key] [--ipv4 <IP>] [--ipv6 <IP>]\n\
+           reidns-server init --domain <t.example.com> [--listen 0.0.0.0:53] [--config /etc/reidns/server.toml] [--key /etc/reidns/server.key] [--ipv4 <IP>] [--ipv6 <IP>] [--psk | --psk-value <b64url>]\n\
            reidns-server run [--config /etc/reidns/server.toml]\n\
            reidns-server print-uri [--config /etc/reidns/server.toml]\n\
+           reidns-server gen-psk\n\
            reidns-server --version\n"
     );
 }
@@ -54,6 +57,19 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     let listen = flag_val(args, "--listen").unwrap_or_else(|| "0.0.0.0:53".into());
     let public_ipv4: Option<Ipv4Addr> = flag_val(args, "--ipv4").and_then(|s| s.parse().ok());
     let public_ipv6: Option<Ipv6Addr> = flag_val(args, "--ipv6").and_then(|s| s.parse().ok());
+    let psk = if let Some(v) = flag_val(args, "--psk-value") {
+        let dec = URL_SAFE_NO_PAD
+            .decode(v.trim())
+            .map_err(|_| "invalid base64url --psk-value".to_string())?;
+        if dec.len() != 32 {
+            return Err("--psk-value must decode to 32 bytes".into());
+        }
+        Some(v.trim().to_string())
+    } else if args.iter().any(|a| a == "--psk") {
+        Some(URL_SAFE_NO_PAD.encode(generate_psk()))
+    } else {
+        None
+    };
 
     let key = if key_path.exists() {
         let cfg = ServerConfig {
@@ -71,6 +87,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
         identity_key_file: key_path.to_string_lossy().into_owned(),
         public_ipv4,
         public_ipv6,
+        psk,
         ..ServerConfig::default()
     };
 
@@ -112,6 +129,10 @@ async fn main() {
 
     let res = match args[1].as_str() {
         "init" => cmd_init(&args[2..]),
+        "gen-psk" => {
+            println!("{}", URL_SAFE_NO_PAD.encode(generate_psk()));
+            Ok(())
+        }
         "print-uri" => {
             let path = PathBuf::from(
                 flag_val(&args[2..], "--config")

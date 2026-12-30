@@ -8,14 +8,16 @@ use rand_core::{OsRng, RngCore};
 use reidns_proto::arq::{RecvTracker, SendTracker, StreamReassembler};
 use reidns_proto::codec::{max_upstream_payload, max_upstream_payload_with_qname};
 use reidns_proto::crypto::{
-    aead_open, aead_seal, derive_session_keys, generate_x25519_keypair, parse_server_pubkey,
-    verify_handshake, ReplayWindow, SessionKeys, AEAD_TAG_LEN,
+    derive_session_keys, derive_session_keys_v2, generate_x25519_keypair, parse_server_pubkey,
+    stamp_hello_psk_nonce, verify_handshake, verify_handshake_v2, HandshakeParamsV2, ReplayWindow,
+    SessionCipher, AEAD_TAG_LEN,
 };
 use reidns_proto::fec::FecDecoder;
 use reidns_proto::frame::{
     decode_subframes, encode_data_header, encode_subframes, lz4_pack_stream_plaintext,
     parse_data_header, DataPlaintext, Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS,
-    FLAG_EXT_WINDOW, FLAG_FEC, INNER_HDR_LEN, OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
+    FLAG_CRYPTO_V2, FLAG_EXT_WINDOW, FLAG_FEC, FLAG_PSK, INNER_HDR_LEN, OUTER_DATA_HDR_LEN,
+    PKT_CLOSE, PKT_DATA,
 };
 use reidns_proto::wire::{
     build_query, build_query_with_qname, extract_query_qname, parse_data_response_verified,
@@ -45,9 +47,9 @@ const EXT_RWND_PKTS: u16 = 256;
 ///   verified resolvers (`score * (inflight+1)/cwnd`) + 8-socket UDP source-port dispersion.
 /// - Clean non-held RTT sampling, download-aware adaptive timeouts, and instant suspected-loss
 ///   retransmit hints keep throughput maximized even across lossy high-latency ISP paths.
-const MULTI_INIT_CWND: f32 = 24.0;
-const MULTI_INIT_SSTHRESH: f32 = 64.0;
-const MULTI_MAX_CWND: f32 = 112.0;
+const MULTI_INIT_CWND: f32 = 32.0;
+const MULTI_INIT_SSTHRESH: f32 = 80.0;
+const MULTI_MAX_CWND: f32 = 128.0;
 const TCP_MAX_CWND_PER_RESOLVER: f32 = 48.0;
 /// Persistent multiplexed TCP/53 framing caps (6 keep-alive sockets/resolver, cap 96 total).
 const TCP_CONNS_PER_RESOLVER: usize = 6;
@@ -137,6 +139,8 @@ pub struct TelemetrySnapshot {
     pub candidate_count: usize,
     pub standby_resolvers: usize,
     pub transport: String,
+    pub crypto_suite: String,
+    pub rekey_epochs: u32,
     pub ext_window: bool,
     pub qname_cap: usize,
     pub pacer_ms: u32,
@@ -202,6 +206,8 @@ struct StatusInner {
     candidate_count: usize,
     standby_resolvers: usize,
     transport: String,
+    crypto_suite: String,
+    rekey_epochs: u32,
     ext_window: bool,
     qname_cap: usize,
     pacer_ms: u32,
@@ -252,6 +258,8 @@ impl TunnelStats {
                 candidate_count,
                 standby_resolvers: 0,
                 transport: "UDP".into(),
+                crypto_suite: String::new(),
+                rekey_epochs: 0,
                 ext_window: false,
                 qname_cap: 101,
                 pacer_ms: 0,
@@ -359,6 +367,13 @@ impl TunnelStats {
     pub fn set_transport(&self, transport: &str) {
         if let Ok(mut g) = self.inner.lock() {
             g.transport = transport.to_string();
+        }
+    }
+
+    pub fn set_crypto_suite(&self, suite: &str, epochs: u32) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.crypto_suite = suite.to_string();
+            g.rekey_epochs = epochs;
         }
     }
 
@@ -479,6 +494,8 @@ impl TunnelStats {
             candidate_count: g.candidate_count,
             standby_resolvers: g.standby_resolvers,
             transport: g.transport.clone(),
+            crypto_suite: g.crypto_suite.clone(),
+            rekey_epochs: g.rekey_epochs,
             ext_window: g.ext_window,
             qname_cap: g.qname_cap,
             pacer_ms: g.pacer_ms,
@@ -2383,6 +2400,7 @@ async fn select_carrier(
             &wave1,
             domain,
             &profile.uri.pubkey,
+            profile.uri.psk,
             profile.encoding,
             profile.carrier,
             profile.stealth,
@@ -2421,6 +2439,7 @@ async fn select_carrier(
             &scan_remaining,
             domain,
             &profile.uri.pubkey,
+            profile.uri.psk,
             profile.encoding,
             profile.carrier,
             profile.stealth,
@@ -2462,6 +2481,7 @@ async fn select_carrier(
                 &combined,
                 domain,
                 &profile.uri.pubkey,
+                profile.uri.psk,
                 profile.encoding,
                 profile.carrier,
                 profile.stealth,
@@ -2499,7 +2519,7 @@ async fn select_carrier(
 
 struct ActiveSession {
     sid: u32,
-    keys: SessionKeys,
+    cipher: SessionCipher,
     carrier: Carrier,
     use_tcp: bool,
     stealth: bool,
@@ -2687,15 +2707,21 @@ async fn perform_handshake(
 
             let sid = OsRng.next_u32().max(1);
             let (cli_sec, cli_pub) = generate_x25519_keypair();
-            let mut cli_nonce = [0u8; 8];
-            OsRng.fill_bytes(&mut cli_nonce);
-            let mut flags = FLAG_EXT_WINDOW;
+            let mut flags = FLAG_EXT_WINDOW | FLAG_CRYPTO_V2;
             if profile.enable_compression {
                 flags |= FLAG_COMPRESS;
             }
             if profile.enable_fec {
                 flags |= FLAG_FEC;
             }
+            let cli_nonce = if let Some(ref psk) = profile.uri.psk {
+                flags |= FLAG_PSK;
+                stamp_hello_psk_nonce(psk, sid, &cli_pub, requested_down, flags)
+            } else {
+                let mut n = [0u8; 8];
+                OsRng.fill_bytes(&mut n);
+                n
+            };
             let hello = Hello {
                 session_id: sid,
                 client_ephem: cli_pub,
@@ -2851,36 +2877,73 @@ async fn perform_handshake(
                 last_err = "HELLO_ACK session_id mismatch".into();
                 continue;
             }
-            if let Err(e) = verify_handshake(
-                &server_pub,
-                &ack.signature,
-                sid,
-                &cli_pub,
-                &ack.server_ephem,
-                &cli_nonce,
-                &ack.server_nonce,
-            ) {
-                last_err = format!("server signature invalid: {e}");
+            let is_v2 = ack.flags & FLAG_CRYPTO_V2 != 0;
+            if profile.uri.psk.is_some() && (!is_v2 || (ack.flags & FLAG_PSK == 0)) {
+                last_err = "server rejected or does not support Crypto v2 + PSK".into();
                 logs.error("crypto", &last_err);
                 return Err(last_err);
             }
-
-            let keys = match derive_session_keys(
-                &cli_sec,
-                &ack.server_ephem,
-                sid,
-                &cli_pub,
-                &ack.server_ephem,
-                &cli_nonce,
-                &ack.server_nonce,
-            ) {
-                Ok(k) => k,
-                Err(e) => {
-                    last_err = format!("bad server ephemeral key: {e}");
+            let cipher = if is_v2 {
+                let params = HandshakeParamsV2 {
+                    server_pubkey: &profile.uri.pubkey,
+                    session_id: sid,
+                    client_ephem: &cli_pub,
+                    server_ephem: &ack.server_ephem,
+                    client_nonce: &cli_nonce,
+                    server_nonce: &ack.server_nonce,
+                    hello_max_down: hello.max_down,
+                    hello_flags: hello.flags,
+                    ack_max_up: ack.max_up,
+                    ack_max_down: ack.max_down,
+                    ack_flags: ack.flags,
+                    psk: profile.uri.psk.as_ref(),
+                };
+                if let Err(e) = verify_handshake_v2(&server_pub, &ack.signature, &params) {
+                    last_err = format!("server v2 signature invalid (possible tamper/downgrade): {e}");
                     logs.error("crypto", &last_err);
-                    continue;
+                    return Err(last_err);
+                }
+                match derive_session_keys_v2(&cli_sec, &ack.server_ephem, &params) {
+                    Ok(kv2) => SessionCipher::from_v2(&kv2),
+                    Err(e) => {
+                        last_err = format!("bad server ephemeral key: {e}");
+                        logs.error("crypto", &last_err);
+                        continue;
+                    }
+                }
+            } else {
+                if let Err(e) = verify_handshake(
+                    &server_pub,
+                    &ack.signature,
+                    sid,
+                    &cli_pub,
+                    &ack.server_ephem,
+                    &cli_nonce,
+                    &ack.server_nonce,
+                ) {
+                    last_err = format!("server signature invalid: {e}");
+                    logs.error("crypto", &last_err);
+                    return Err(last_err);
+                }
+                match derive_session_keys(
+                    &cli_sec,
+                    &ack.server_ephem,
+                    sid,
+                    &cli_pub,
+                    &ack.server_ephem,
+                    &cli_nonce,
+                    &ack.server_nonce,
+                ) {
+                    Ok(k) => SessionCipher::from_v1(&k),
+                    Err(e) => {
+                        last_err = format!("bad server ephemeral key: {e}");
+                        logs.error("crypto", &last_err);
+                        continue;
+                    }
                 }
             };
+            let suite = cipher.suite_name();
+            stats.set_crypto_suite(suite, 0);
             let allow_compress = profile.enable_compression && (ack.flags & FLAG_COMPRESS != 0);
             let allow_fec = profile.enable_fec && (ack.flags & FLAG_FEC != 0);
             let ext_window = ack.flags & FLAG_EXT_WINDOW != 0;
@@ -2919,7 +2982,7 @@ async fn perform_handshake(
             logs.info(
                 "session",
                 format!(
-                    "connected sid=0x{sid:08x} via={tlabel} carrier={} mode=multi-aimd primary={resolver} qname={slot_qname} max_down={eff_down}B rwnd={max_rwnd} ext={ext_window} pipe={} verified={v_cnt}",
+                    "connected sid=0x{sid:08x} crypto={suite} via={tlabel} carrier={} mode=multi-aimd primary={resolver} qname={slot_qname} max_down={eff_down}B rwnd={max_rwnd} ext={ext_window} pipe={} verified={v_cnt}",
                     carrier.as_str(),
                     profile.pipeline,
                 ),
@@ -2933,7 +2996,7 @@ async fn perform_handshake(
             return Ok((
                 ActiveSession {
                     sid,
-                    keys,
+                    cipher,
                     carrier,
                     use_tcp: eff_tcp,
                     stealth: eff_stealth,
@@ -3115,6 +3178,12 @@ fn build_next_upstream(sess: &mut ActiveSession, now: Instant) -> Option<(u32, V
 
             // Priority 4: Interactive QoS + DRR across ready streams with Open+Data+Fin coalescing.
             if sess.send_arq.can_send(sess.max_rwnd) {
+                let fec_reserve = if sess.allow_fec {
+                    sess.send_arq.fec_reserve_bytes()
+                } else {
+                    0
+                };
+                let data_limit = max_body.saturating_sub(fec_reserve);
                 let mut spins = sess.prio_ring.len() + sess.ready_ring.len();
                 let mut remove_sids = Vec::new();
                 while spins > 0 && used + 3 <= max_body {
@@ -3170,8 +3239,8 @@ fn build_next_upstream(sess: &mut ActiveSession, now: Instant) -> Option<(u32, V
                             }
 
                             // 2) Immediately pack StreamData after StreamOpen in the SAME DNS query!
-                            if !open_blocked && !st.tx_buf.is_empty() && used + 9 < max_body {
-                                let avail = max_body - used - 9;
+                            if !open_blocked && !st.tx_buf.is_empty() && used + 9 < data_limit {
+                                let avail = data_limit - used - 9;
                                 // Avoid splitting tiny upstream packets (<160B) across streams (saves 9B hdr!).
                                 let quantum = if spins > 0 && avail > 160 { avail.min(128) } else { avail };
                                 let mut take = st.tx_buf.len().min(quantum);
@@ -3308,10 +3377,7 @@ fn build_next_upstream(sess: &mut ActiveSession, now: Instant) -> Option<(u32, V
         }
         pt_wire
     };
-    let ct = aead_seal(&sess.keys.c2s, true, seq, &hdr, &pt_wire).ok()?;
-    let mut pkt = Vec::with_capacity(hdr.len() + ct.len());
-    pkt.extend_from_slice(&hdr);
-    pkt.extend_from_slice(&ct);
+    let pkt = sess.cipher.c2s.seal_packet(seq, &hdr, &pt_wire).ok()?;
     sess.need_ack = false;
     Some((seq, pkt, has_work))
 }
@@ -3334,9 +3400,7 @@ fn handle_downstream_packet(
     if !sess.replay.would_accept(rseq) {
         return (false, false);
     }
-    let Ok(pt_bytes) = aead_open(
-        &sess.keys.s2c,
-        false,
+    let Ok(pt_bytes) = sess.cipher.s2c.open_packet(
         rseq,
         &raw[..OUTER_DATA_HDR_LEN],
         &raw[OUTER_DATA_HDR_LEN..],
@@ -3525,12 +3589,9 @@ async fn send_close_packet(
         rwnd: sess.max_rwnd,
         body: Vec::new(),
     };
-    let Ok(ct) = aead_seal(&sess.keys.c2s, true, seq, &hdr, &pt.encode(false)) else {
+    let Ok(pkt) = sess.cipher.c2s.seal_packet(seq, &hdr, &pt.encode(false)) else {
         return;
     };
-    let mut pkt = Vec::with_capacity(hdr.len() + ct.len());
-    pkt.extend_from_slice(&hdr);
-    pkt.extend_from_slice(&ct);
     let resolver = pool.pick_any(Instant::now());
     let domain = &profile.uri.domains[0];
     if let Ok(q) = build_query(
@@ -3845,6 +3906,7 @@ async fn run_engine_loop(
             if !remaining.is_empty() {
                 let dom = profile.uri.domains[0].clone();
                 let pk = profile.uri.pubkey;
+                let psk = profile.uri.psk;
                 let enc = profile.encoding;
                 let forced = profile.carrier;
                 let stealth_bg = sess.stealth;
@@ -3862,6 +3924,7 @@ async fn run_engine_loop(
                             chunk,
                             &dom,
                             &pk,
+                            psk,
                             enc,
                             forced,
                             stealth_bg,
@@ -4302,6 +4365,7 @@ async fn run_engine_loop(
                 stats
                     .retransmits
                     .store(sess.send_arq.retransmits, Ordering::Relaxed);
+                stats.set_crypto_suite(sess.cipher.suite_name(), sess.cipher.max_epoch());
                 stats.update_metrics(
                     sess.send_arq.srtt.as_millis().min(u32::MAX as u128) as u32,
                     sess.send_arq.rto().as_millis().min(u32::MAX as u128) as u32,
@@ -4464,11 +4528,11 @@ mod tests {
         let mut pool = ResolverPool::new(&[a], 101, 253, false);
         pool.apply_discovered(&[disc(a, Carrier::Txt, 80)]);
         let now = Instant::now();
-        // Single resolver starts at cwnd=24 (NOT 256!).
-        assert_eq!(pool.effective_total_cwnd(now, 256, false), 24);
-        // Adding a second healthy resolver scales total cwnd cleanly to 48.
+        // Single resolver starts at cwnd=32 (NOT 256!).
+        assert_eq!(pool.effective_total_cwnd(now, 256, false), 32);
+        // Adding a second healthy resolver scales total cwnd cleanly to 64.
         pool.apply_discovered(&[disc(b, Carrier::Txt, 90)]);
-        assert_eq!(pool.effective_total_cwnd(now, 256, false), 48);
+        assert_eq!(pool.effective_total_cwnd(now, 256, false), 64);
         // Active transfer uses Weighted Least-Loaded Parallel Striping across BOTH a & b!
         let (_, p1, _) = pool.pick_with_carrier_qname(now, Carrier::Txt, false, 0, true);
         pool.on_send_addr(p1);

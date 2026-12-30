@@ -11,6 +11,7 @@ import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -34,6 +35,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CallSplit
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ChevronRight
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -44,10 +46,14 @@ import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Share
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Terminal
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -62,22 +68,27 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.reidns.client.R
 import io.reidns.client.model.AppSettings
 import io.reidns.client.model.SelfTestReport
 import io.reidns.client.model.ServerProfile
+import io.reidns.client.model.SplitMode
 import io.reidns.client.model.Telemetry
 import io.reidns.client.model.TunnelMode
 import io.reidns.client.model.formatBytes
 import io.reidns.client.model.formatDuration
 import io.reidns.client.model.formatRate
+import io.reidns.client.ui.UiStrings
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.components.DualSparkline
 import io.reidns.client.ui.components.MetricCell
@@ -85,6 +96,7 @@ import io.reidns.client.ui.components.SegmentedModeSwitch
 import io.reidns.client.ui.components.SignalBadge
 import io.reidns.client.ui.components.StatusDot
 import io.reidns.client.ui.theme.SignalColors
+import io.reidns.client.update.UpdateUiState
 import kotlinx.coroutines.delay
 
 @Composable
@@ -94,16 +106,20 @@ fun TunnelScreen(
     candidateCount: Int,
     candidateSourceName: String,
     settings: AppSettings,
+    strings: UiStrings,
     telemetry: Telemetry,
     rxHistory: List<Long>,
     txHistory: List<Long>,
     selfTest: SelfTestReport?,
     testingHealth: Boolean,
+    updateState: UpdateUiState,
     onToggleConnect: () -> Unit,
     onReconnect: () -> Unit,
     onRunHealthCheck: () -> Unit,
     onModeChange: (TunnelMode) -> Unit,
     onPinResolver: (String) -> Unit,
+    onOpenUpdateDialog: () -> Unit,
+    onDismissUpdateBanner: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenSplitTunnel: () -> Unit,
     onOpenProfiles: () -> Unit,
@@ -131,12 +147,12 @@ fun TunnelScreen(
         label = "accent"
     )
     val stateLabel = when (telemetry.state) {
-        "connected" -> "ONLINE"
-        "probing" -> "PROBING"
-        "handshaking" -> "HANDSHAKE"
-        "reconnecting" -> "RECONNECT"
-        "error" -> "ERROR"
-        else -> "STANDBY"
+        "connected" -> if (telemetry.transferVerified) strings.online else strings.verifying
+        "probing" -> if (telemetry.connectStage == "scanning") strings.scanning else strings.probing
+        "handshaking" -> strings.handshaking
+        "reconnecting" -> strings.reconnecting
+        "error" -> strings.error
+        else -> strings.standby
     }
 
     val pulse = rememberInfiniteTransition(label = "pulse")
@@ -164,17 +180,26 @@ fun TunnelScreen(
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        // Header bar
+        // Branded Header Bar with ReiDns Logo
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                Image(
+                    painter = painterResource(R.drawable.reidns_logo_mark),
+                    contentDescription = "ReiDns",
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Color.Black)
+                        .border(1.dp, SignalColors.Coffee.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
+                )
                 Text(
                     text = "ReiDns",
                     color = SignalColors.TextPrimary,
-                    fontSize = 24.sp,
+                    fontSize = 23.sp,
                     fontWeight = FontWeight.Bold,
                     letterSpacing = (-0.5).sp
                 )
@@ -188,6 +213,75 @@ fun TunnelScreen(
                 }
                 IconButton(onClick = onOpenSettings) {
                     Icon(Icons.Rounded.Settings, contentDescription = "Settings", tint = SignalColors.TextSecondary)
+                }
+            }
+        }
+
+        // Direct In-App Update Available Banner
+        val availUpdate = updateState.available
+        if (availUpdate != null && availUpdate.tagName != updateState.dismissedTag) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = SignalColors.AmberDim,
+                border = BorderStroke(1.dp, SignalColors.Amber.copy(alpha = 0.65f))
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(
+                            Icons.Rounded.SystemUpdate,
+                            contentDescription = null,
+                            tint = SignalColors.Amber,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Column {
+                            Text(
+                                text = "${strings.updateAvailable} · v${availUpdate.versionName}",
+                                color = SignalColors.TextPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${availUpdate.tagName} · Direct signed APK update",
+                                color = SignalColors.Amber,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Button(
+                            onClick = onOpenUpdateDialog,
+                            shape = RoundedCornerShape(9.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = SignalColors.CoffeeDeep,
+                                contentColor = SignalColors.TextPrimary
+                            )
+                        ) {
+                            Text(strings.updateNow, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                        IconButton(
+                            onClick = onDismissUpdateBanner,
+                            modifier = Modifier.size(28.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Dismiss",
+                                tint = SignalColors.TextSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -217,7 +311,7 @@ fun TunnelScreen(
                         overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = profile?.domains?.joinToString(", ") ?: "Tap to import a reidns:// URI",
+                        text = profile?.domains?.joinToString(", ") ?: "Tap to import a reidns:// URI or QR",
                         color = SignalColors.TextSecondary,
                         fontSize = 11.sp,
                         fontFamily = FontFamily.Monospace,
@@ -226,8 +320,11 @@ fun TunnelScreen(
                     )
                 }
                 if (profile != null) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        SignalBadge(text = "MAX", accent = SignalColors.Coffee)
+                    Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        if (profile.hasPsk) {
+                            SignalBadge(text = "PQ-PSK", accent = SignalColors.Amber)
+                        }
+                        SignalBadge(text = settings.trafficProfile.label.uppercase(), accent = SignalColors.Coffee)
                         SignalBadge(
                             text = if (settings.carrierOverride.isBlank() || settings.carrierOverride == "auto") "AUTO" else settings.carrierOverride.uppercase(),
                             accent = SignalColors.Ice
@@ -330,9 +427,9 @@ fun TunnelScreen(
                             Spacer(Modifier.height(4.dp))
                             Text(
                                 text = when {
-                                    telemetry.isConnected -> "DISCONNECT"
-                                    telemetry.isBusy -> "STOP"
-                                    else -> "CONNECT"
+                                    telemetry.isConnected -> strings.disconnect
+                                    telemetry.isBusy -> strings.stop
+                                    else -> strings.connect
                                 },
                                 color = if (telemetry.isConnected) SignalColors.Coffee else SignalColors.TextSecondary,
                                 fontSize = 11.sp,
@@ -342,6 +439,39 @@ fun TunnelScreen(
                             )
                         }
                     }
+                }
+            }
+
+            // Live Step-by-Step Connection Readiness Progress Bar
+            if (telemetry.isBusy || (telemetry.isConnected && !telemetry.transferVerified)) {
+                Spacer(Modifier.height(14.dp))
+                val frac = (telemetry.connectProgress / 100f).coerceIn(0.05f, 1f)
+                LinearProgressIndicator(
+                    progress = { frac },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(3.dp)),
+                    color = accentColor,
+                    trackColor = SignalColors.Elevated
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = telemetry.connectStage.uppercase(),
+                        color = accentColor,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        text = "${telemetry.connectProgress}%",
+                        color = SignalColors.TextSecondary,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
                 }
             }
 
@@ -356,9 +486,10 @@ fun TunnelScreen(
                 Spacer(Modifier.width(8.dp))
                 Text(
                     text = if (telemetry.isConnected) {
-                        "MULTI-AIMD · $uptime · ${telemetry.activeResolver.ifBlank { resolvers.firstOrNull().orEmpty() }}"
+                        val pingPart = if (telemetry.serverPingMs > 0) " · ${telemetry.serverPingMs}ms" else ""
+                        "$uptime$pingPart · ${telemetry.activeResolver.ifBlank { resolvers.firstOrNull().orEmpty() }}"
                     } else if (telemetry.isBusy) {
-                        "${stateLabel.lowercase().replaceFirstChar { it.uppercase() }} across $candidateCount candidate(s)…"
+                        "${stateLabel} · $candidateCount candidate(s)…"
                     } else {
                         "$candidateCount IPs ($candidateSourceName) · Multi-AIMD"
                     },
@@ -378,6 +509,15 @@ fun TunnelScreen(
                     horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (telemetry.cryptoSuite.isNotBlank()) {
+                        val cLabel = when (telemetry.cryptoSuite) {
+                            "v2-pq-psk" -> "V2·PQ-PSK"
+                            "v2-ratchet" -> "V2·RATCHET"
+                            else -> "V1"
+                        }
+                        val epSuffix = if (telemetry.rekeyEpochs > 0) " E${telemetry.rekeyEpochs}" else ""
+                        SignalBadge("$cLabel$epSuffix", if (telemetry.cryptoSuite == "v2-pq-psk") SignalColors.Amber else SignalColors.Coffee)
+                    }
                     if (telemetry.activeCarrier.isNotBlank()) {
                         SignalBadge(telemetry.activeCarrier.uppercase(), SignalColors.Ice)
                     }
@@ -388,8 +528,8 @@ fun TunnelScreen(
                     if (telemetry.transport.equals("TCP", ignoreCase = true)) {
                         SignalBadge("TCP/53", SignalColors.Amber)
                     }
-                    if (telemetry.pacerMs > 0) {
-                        SignalBadge("PACER ${telemetry.pacerMs}ms", SignalColors.Amber)
+                    if (settings.iranSafe) {
+                        SignalBadge("IRAN-SAFE", SignalColors.Amber)
                     }
                     if (telemetry.standbyResolvers > 0) {
                         SignalBadge("+${telemetry.standbyResolvers} BAK", SignalColors.TextMuted)
@@ -401,7 +541,7 @@ fun TunnelScreen(
             }
         }
 
-        // Live Resolver Pool Card (manual lock + confirmed-dead-only failover visibility)
+        // Live Resolver Pool Card
         if (telemetry.isConnected && telemetry.poolEntries.isNotEmpty()) {
             val orderedPool = remember(telemetry.poolEntries) {
                 telemetry.poolEntries.sortedWith(
@@ -502,7 +642,7 @@ fun TunnelScreen(
             }
         }
 
-        // Live Health Check Card (proves DNS + HTTP actually traverse the tunnel!)
+        // Live Health Check Card
         BentoCard(modifier = Modifier.fillMaxWidth()) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -628,7 +768,7 @@ fun TunnelScreen(
                 modifier = Modifier.weight(1f)
             )
             MetricCell(
-                label = "Carrier / Link",
+                label = "Carrier / Pipe",
                 value = if (telemetry.activeCarrier.isNotBlank()) "${telemetry.activeCarrier} · ${telemetry.transport} · ${telemetry.activePipeline.coerceAtLeast(settings.pipeline)}" else "—",
                 accent = SignalColors.Ice,
                 modifier = Modifier.weight(1f)
@@ -692,12 +832,12 @@ fun TunnelScreen(
             }
         }
 
-        // Split Tunnel quick-access card (Select App / Bypass Selected)
+        // Split Tunnel quick-access card
         BentoCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable { onOpenSplitTunnel() },
-            borderColor = if (settings.splitMode != io.reidns.client.model.SplitMode.ALL) {
+            borderColor = if (settings.splitMode != SplitMode.ALL) {
                 SignalColors.Coffee.copy(alpha = 0.5f)
             } else {
                 SignalColors.Border
@@ -721,16 +861,16 @@ fun TunnelScreen(
                     )
                     Column {
                         Text(
-                            "Split Tunneling",
+                            strings.splitTunneling,
                             color = SignalColors.TextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold
                         )
                         Text(
                             text = when (settings.splitMode) {
-                                io.reidns.client.model.SplitMode.ALL -> "All Apps · Tap to bypass or select apps"
-                                io.reidns.client.model.SplitMode.BYPASS -> "Bypass Selected · ${settings.splitApps.size} app(s)"
-                                io.reidns.client.model.SplitMode.ONLY -> "Only Selected · ${settings.splitApps.size} app(s)"
+                                SplitMode.ALL -> "All Apps · Tap to bypass or select apps"
+                                SplitMode.BYPASS -> "Bypass Selected · ${settings.splitApps.size} app(s)"
+                                SplitMode.ONLY -> "Only Selected · ${settings.splitApps.size} app(s)"
                             },
                             color = SignalColors.TextSecondary,
                             fontSize = 11.sp,

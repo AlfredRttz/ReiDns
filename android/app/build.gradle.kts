@@ -19,7 +19,7 @@ android {
         minSdk = 24
         targetSdk = 35
         versionCode = (project.findProperty("reidnsVersionCode") as? String)?.toIntOrNull() ?: 1
-        versionName = "0.7.0"
+        versionName = "0.8.0"
 
         ndk {
             when (abiSplitFilter) {
@@ -102,4 +102,5 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.google.zxing:core:3.5.3")
 }

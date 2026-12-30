@@ -37,8 +37,11 @@ struct GlobalState {
 fn state() -> &'static GlobalState {
     static STATE: OnceLock<GlobalState> = OnceLock::new();
     STATE.get_or_init(|| {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(3);
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .enable_all()
             .build()
             .expect("tokio runtime");
@@ -302,6 +305,8 @@ pub extern "system" fn Java_io_reidns_client_nativebridge_ReiDnsNative_nativeGet
                 candidate_count: 0,
                 standby_resolvers: 0,
                 transport: "UDP".into(),
+                crypto_suite: String::new(),
+                rekey_epochs: 0,
                 ext_window: false,
                 qname_cap: 101,
                 pacer_ms: 0,

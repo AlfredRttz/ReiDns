@@ -3,12 +3,13 @@ use rand_core::{OsRng, RngCore};
 use reidns_proto::codec::{max_upstream_payload_with_qname, LabelEncoding};
 use reidns_proto::config::ClientUri;
 use reidns_proto::crypto::{
-    aead_seal, ct_eq, derive_session_keys, generate_x25519_keypair, parse_server_pubkey,
-    verify_handshake,
+    ct_eq, derive_session_keys, derive_session_keys_v2, generate_x25519_keypair,
+    parse_server_pubkey, stamp_hello_psk_nonce, verify_handshake, verify_handshake_v2,
+    HandshakeParamsV2, SessionCipher,
 };
 use reidns_proto::frame::{
     encode_data_header, pack_meta, unpack_meta, DataPlaintext, Hello, HelloAck, FLAG_COMPRESS,
-    FLAG_EXT_WINDOW, FLAG_FEC, PKT_CLOSE, PKT_PROBE,
+    FLAG_CRYPTO_V2, FLAG_EXT_WINDOW, FLAG_FEC, FLAG_PSK, PKT_CLOSE, PKT_PROBE,
 };
 use reidns_proto::wire::{
     build_query, extract_query_qname, parse_data_response_verified, Carrier, RespIssue,
@@ -401,6 +402,7 @@ pub async fn verify_handshake_tcp_via(
     resolver: SocketAddr,
     domain: &str,
     server_pubkey: &[u8; 32],
+    psk: Option<[u8; 32]>,
     enc: LabelEncoding,
     carrier: Carrier,
     stealth: bool,
@@ -411,14 +413,21 @@ pub async fn verify_handshake_tcp_via(
     let mut stream = connect_tcp_protected(resolver, timeout, protect).await?;
     let sid = OsRng.next_u32().max(1);
     let (cli_sec, cli_pub) = generate_x25519_keypair();
-    let mut cli_nonce = [0u8; 8];
-    OsRng.fill_bytes(&mut cli_nonce);
+    let mut hflags = FLAG_COMPRESS | FLAG_FEC | FLAG_EXT_WINDOW | FLAG_CRYPTO_V2;
+    let cli_nonce = if let Some(ref p) = psk {
+        hflags |= FLAG_PSK;
+        stamp_hello_psk_nonce(p, sid, &cli_pub, 12288, hflags)
+    } else {
+        let mut n = [0u8; 8];
+        OsRng.fill_bytes(&mut n);
+        n
+    };
     let hello = Hello {
         session_id: sid,
         client_ephem: cli_pub,
         client_nonce: cli_nonce,
         max_down: 12288,
-        flags: FLAG_COMPRESS | FLAG_FEC | FLAG_EXT_WINDOW,
+        flags: hflags,
     };
     let qid = (OsRng.next_u32() as u16).max(1);
     let pkt = build_query(qid, domain, &hello.encode(), carrier, enc, 0, stealth)
@@ -452,26 +461,55 @@ pub async fn verify_handshake_tcp_via(
     if ack.session_id != sid {
         return Err("sid mismatch".into());
     }
-    verify_handshake(
-        &server_pub,
-        &ack.signature,
-        sid,
-        &cli_pub,
-        &ack.server_ephem,
-        &cli_nonce,
-        &ack.server_nonce,
-    )
-    .map_err(|e| format!("bad server sig: {e}"))?;
+    let is_v2 = ack.flags & FLAG_CRYPTO_V2 != 0;
+    if psk.is_some() && (!is_v2 || (ack.flags & FLAG_PSK == 0)) {
+        return Err("server missing PSK/v2 support".into());
+    }
+    let cipher_opt = if is_v2 {
+        let params = HandshakeParamsV2 {
+            server_pubkey,
+            session_id: sid,
+            client_ephem: &cli_pub,
+            server_ephem: &ack.server_ephem,
+            client_nonce: &cli_nonce,
+            server_nonce: &ack.server_nonce,
+            hello_max_down: hello.max_down,
+            hello_flags: hello.flags,
+            ack_max_up: ack.max_up,
+            ack_max_down: ack.max_down,
+            ack_flags: ack.flags,
+            psk: psk.as_ref(),
+        };
+        verify_handshake_v2(&server_pub, &ack.signature, &params)
+            .map_err(|e| format!("bad server sig: {e}"))?;
+        derive_session_keys_v2(&cli_sec, &ack.server_ephem, &params)
+            .ok()
+            .map(|k| SessionCipher::from_v2(&k))
+    } else {
+        verify_handshake(
+            &server_pub,
+            &ack.signature,
+            sid,
+            &cli_pub,
+            &ack.server_ephem,
+            &cli_nonce,
+            &ack.server_nonce,
+        )
+        .map_err(|e| format!("bad server sig: {e}"))?;
+        derive_session_keys(
+            &cli_sec,
+            &ack.server_ephem,
+            sid,
+            &cli_pub,
+            &ack.server_ephem,
+            &cli_nonce,
+            &ack.server_nonce,
+        )
+        .ok()
+        .map(|k| SessionCipher::from_v1(&k))
+    };
     // Cleanly close temporary probe session on server so scans never exhaust `max_sessions`.
-    if let Ok(keys) = derive_session_keys(
-        &cli_sec,
-        &ack.server_ephem,
-        sid,
-        &cli_pub,
-        &ack.server_ephem,
-        &cli_nonce,
-        &ack.server_nonce,
-    ) {
+    if let Some(cipher) = cipher_opt {
         let hdr = encode_data_header(PKT_CLOSE, sid, 1);
         let pt = DataPlaintext {
             ack_seq: 0,
@@ -479,10 +517,7 @@ pub async fn verify_handshake_tcp_via(
             rwnd: 60,
             body: Vec::new(),
         };
-        if let Ok(ct) = aead_seal(&keys.c2s, true, 1, &hdr, &pt.encode(false)) {
-            let mut close_pkt = Vec::with_capacity(hdr.len() + ct.len());
-            close_pkt.extend_from_slice(&hdr);
-            close_pkt.extend_from_slice(&ct);
+        if let Ok(close_pkt) = cipher.c2s.seal_packet(1, &hdr, &pt.encode(false)) {
             if let Ok(cq) = build_query(qid.wrapping_add(1).max(1), domain, &close_pkt, carrier, enc, 0, stealth) {
                 let clen = (cq.len() as u16).to_be_bytes();
                 let _ = tokio::time::timeout(Duration::from_millis(120), async {
@@ -584,6 +619,7 @@ pub async fn verify_handshake_via(
     resolver: SocketAddr,
     domain: &str,
     server_pubkey: &[u8; 32],
+    psk: Option<[u8; 32]>,
     enc: LabelEncoding,
     carrier: Carrier,
     stealth: bool,
@@ -628,14 +664,21 @@ pub async fn verify_handshake_via(
         let req_down = if udp_sz == 0 { 512 } else { udp_sz };
         let sid = OsRng.next_u32().max(1);
         let (cli_sec, cli_pub) = generate_x25519_keypair();
-        let mut cli_nonce = [0u8; 8];
-        OsRng.fill_bytes(&mut cli_nonce);
+        let mut hflags = FLAG_COMPRESS | FLAG_FEC | FLAG_EXT_WINDOW | FLAG_CRYPTO_V2;
+        let cli_nonce = if let Some(ref p) = psk {
+            hflags |= FLAG_PSK;
+            stamp_hello_psk_nonce(p, sid, &cli_pub, req_down, hflags)
+        } else {
+            let mut n = [0u8; 8];
+            OsRng.fill_bytes(&mut n);
+            n
+        };
         let hello = Hello {
             session_id: sid,
             client_ephem: cli_pub,
             client_nonce: cli_nonce,
             max_down: req_down,
-            flags: FLAG_COMPRESS | FLAG_FEC | FLAG_EXT_WINDOW,
+            flags: hflags,
         };
         let qid = (OsRng.next_u32() as u16).max(1);
         let pkt = build_query(qid, domain, &hello.encode(), carrier, enc, udp_sz, stealth)
@@ -668,26 +711,55 @@ pub async fn verify_handshake_via(
                         last_err = "sid mismatch".into();
                         break;
                     }
-                    verify_handshake(
-                        &server_pub,
-                        &ack.signature,
-                        sid,
-                        &cli_pub,
-                        &ack.server_ephem,
-                        &cli_nonce,
-                        &ack.server_nonce,
-                    )
-                    .map_err(|e| format!("bad server sig: {e}"))?;
+                    let is_v2 = ack.flags & FLAG_CRYPTO_V2 != 0;
+                    if psk.is_some() && (!is_v2 || (ack.flags & FLAG_PSK == 0)) {
+                        return Err("server missing PSK/v2 support".into());
+                    }
+                    let cipher_opt = if is_v2 {
+                        let params = HandshakeParamsV2 {
+                            server_pubkey,
+                            session_id: sid,
+                            client_ephem: &cli_pub,
+                            server_ephem: &ack.server_ephem,
+                            client_nonce: &cli_nonce,
+                            server_nonce: &ack.server_nonce,
+                            hello_max_down: hello.max_down,
+                            hello_flags: hello.flags,
+                            ack_max_up: ack.max_up,
+                            ack_max_down: ack.max_down,
+                            ack_flags: ack.flags,
+                            psk: psk.as_ref(),
+                        };
+                        verify_handshake_v2(&server_pub, &ack.signature, &params)
+                            .map_err(|e| format!("bad server sig: {e}"))?;
+                        derive_session_keys_v2(&cli_sec, &ack.server_ephem, &params)
+                            .ok()
+                            .map(|k| SessionCipher::from_v2(&k))
+                    } else {
+                        verify_handshake(
+                            &server_pub,
+                            &ack.signature,
+                            sid,
+                            &cli_pub,
+                            &ack.server_ephem,
+                            &cli_nonce,
+                            &ack.server_nonce,
+                        )
+                        .map_err(|e| format!("bad server sig: {e}"))?;
+                        derive_session_keys(
+                            &cli_sec,
+                            &ack.server_ephem,
+                            sid,
+                            &cli_pub,
+                            &ack.server_ephem,
+                            &cli_nonce,
+                            &ack.server_nonce,
+                        )
+                        .ok()
+                        .map(|k| SessionCipher::from_v1(&k))
+                    };
                     // Fire-and-forget PKT_CLOSE so probe sessions do not linger on the server.
-                    if let Ok(keys) = derive_session_keys(
-                        &cli_sec,
-                        &ack.server_ephem,
-                        sid,
-                        &cli_pub,
-                        &ack.server_ephem,
-                        &cli_nonce,
-                        &ack.server_nonce,
-                    ) {
+                    if let Some(cipher) = cipher_opt {
                         let hdr = encode_data_header(PKT_CLOSE, sid, 1);
                         let pt = DataPlaintext {
                             ack_seq: 0,
@@ -695,10 +767,7 @@ pub async fn verify_handshake_via(
                             rwnd: 60,
                             body: Vec::new(),
                         };
-                        if let Ok(ct) = aead_seal(&keys.c2s, true, 1, &hdr, &pt.encode(false)) {
-                            let mut close_pkt = Vec::with_capacity(hdr.len() + ct.len());
-                            close_pkt.extend_from_slice(&hdr);
-                            close_pkt.extend_from_slice(&ct);
+                        if let Ok(close_pkt) = cipher.c2s.seal_packet(1, &hdr, &pt.encode(false)) {
                             if let Ok(cq) = build_query(
                                 qid.wrapping_add(1).max(1),
                                 domain,
@@ -834,6 +903,7 @@ pub async fn discover_live_resolvers(
     candidates: &[SocketAddr],
     domain: &str,
     server_pubkey: &[u8; 32],
+    psk: Option<[u8; 32]>,
     enc: LabelEncoding,
     forced_carrier: Option<Carrier>,
     stealth: bool,
@@ -847,6 +917,7 @@ pub async fn discover_live_resolvers(
         candidates,
         domain,
         server_pubkey,
+        psk,
         enc,
         forced_carrier,
         stealth,
@@ -866,6 +937,7 @@ pub async fn discover_live_resolvers_adaptive(
     candidates: &[SocketAddr],
     domain: &str,
     server_pubkey: &[u8; 32],
+    psk: Option<[u8; 32]>,
     enc: LabelEncoding,
     forced_carrier: Option<Carrier>,
     stealth: bool,
@@ -881,6 +953,7 @@ pub async fn discover_live_resolvers_adaptive(
         candidates,
         domain,
         server_pubkey,
+        psk,
         enc,
         forced_carrier,
         stealth,
@@ -901,6 +974,7 @@ pub async fn discover_live_resolvers_ex(
     candidates: &[SocketAddr],
     domain: &str,
     server_pubkey: &[u8; 32],
+    psk: Option<[u8; 32]>,
     enc: LabelEncoding,
     forced_carrier: Option<Carrier>,
     stealth: bool,
@@ -996,6 +1070,7 @@ pub async fn discover_live_resolvers_ex(
                         addr,
                         &dom,
                         &pk,
+                        psk,
                         enc,
                         carrier,
                         wave_stealth,
@@ -1042,7 +1117,7 @@ pub async fn discover_live_resolvers_ex(
                     }
                 });
             }
-            // Stream results immediately (WhiteDNS-style): never block waiting for the slowest IP!
+            // Stream results immediately: never block waiting for the slowest IP!
             let mut grace_deadline: Option<tokio::time::Instant> = None;
             loop {
                 if cancel.load(Ordering::Relaxed) || wave_found.len() >= want {
@@ -1129,6 +1204,7 @@ pub async fn discover_live_resolvers_ex(
                         addr,
                         &dom,
                         &pk,
+                        psk,
                         enc,
                         carrier,
                         wave_stealth,
@@ -1347,6 +1423,7 @@ pub async fn probe_resolvers_ex(
     let stealth = uri.mode.eq_ignore_ascii_case("stealth");
     let tag = expected_pubkey_tag(&uri.pubkey);
     let server_pk = uri.pubkey;
+    let server_psk = uri.psk;
     let carrier_list: Vec<Carrier> = if carriers.is_empty() {
         vec![Carrier::Txt, Carrier::Svcb, Carrier::Null, Carrier::Https]
     } else {
@@ -1520,6 +1597,7 @@ pub async fn probe_resolvers_ex(
                                     addr,
                                     &domain,
                                     &server_pk,
+                                    server_psk,
                                     enc,
                                     carrier,
                                     stealth,

@@ -3,10 +3,17 @@ package io.reidns.client.ui.screens
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -31,6 +38,9 @@ import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileCopy
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material.icons.rounded.QrCode2
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
@@ -42,6 +52,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,28 +62,43 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.reidns.client.model.ServerProfile
+import io.reidns.client.model.SubscriptionItem
+import io.reidns.client.ui.UiStrings
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.components.SignalBadge
 import io.reidns.client.ui.theme.SignalColors
+import io.reidns.client.util.QrUtils
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun ProfilesScreen(
     profiles: List<ServerProfile>,
+    subscriptions: List<SubscriptionItem>,
+    refreshingSubIds: Set<String>,
     activeProfileId: String?,
     candidateCount: Int,
     candidateSourceName: String,
+    strings: UiStrings,
     onSelect: (String) -> Unit,
     onImportUri: (String, String?) -> Result<ServerProfile>,
-    onImportSubscription: (String, (Result<Int>) -> Unit) -> Unit,
+    onImportQrImage: (Uri, (Result<ServerProfile>) -> Unit) -> Unit,
+    onAddSubscription: (String, String, (Result<Int>) -> Unit) -> Unit,
+    onRefreshSubscription: (String, (Result<Int>) -> Unit) -> Unit,
+    onDeleteSubscription: (String) -> Unit,
     onImportResolversFile: () -> Unit,
     onDuplicate: (String) -> Unit,
-    onSaveManual: (String?, String, String, String, String, String, String) -> Result<ServerProfile>,
+    onSaveManual: (String?, String, String, String, String, String, String, String) -> Result<ServerProfile>,
     onDelete: (String) -> Unit
 ) {
     val ctx = LocalContext.current
@@ -81,7 +107,22 @@ fun ProfilesScreen(
     var editingProfile by remember { mutableStateOf<ServerProfile?>(null) }
     var showManualDialog by remember { mutableStateOf(false) }
     var deleteCandidate by remember { mutableStateOf<ServerProfile?>(null) }
+    var qrProfile by remember { mutableStateOf<ServerProfile?>(null) }
     var query by remember { mutableStateOf("") }
+    val dateFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.US) }
+
+    val qrImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetContent()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        onImportQrImage(uri) { res ->
+            res.onSuccess { p ->
+                Toast.makeText(ctx, "Imported QR profile: ${p.name}", Toast.LENGTH_SHORT).show()
+            }.onFailure { err ->
+                Toast.makeText(ctx, err.message ?: "No valid ReiDns QR found", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
 
     val filtered = remember(profiles, query) {
         if (query.isBlank()) profiles
@@ -101,38 +142,56 @@ fun ProfilesScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Profiles", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                OutlinedButton(
-                    onClick = { showSubDialog = true },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SignalColors.Coffee.copy(alpha = 0.55f))
-                ) {
-                    Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp), tint = SignalColors.Coffee)
-                    Spacer(Modifier.width(4.dp))
-                    Text("Sub", color = SignalColors.Coffee, fontSize = 12.sp)
-                }
-                OutlinedButton(
-                    onClick = { showImportDialog = true },
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, SignalColors.BorderBright)
-                ) {
-                    Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("URI", fontSize = 12.sp)
-                }
-                Button(
-                    onClick = {
-                        editingProfile = null
-                        showManualDialog = true
-                    },
-                    shape = RoundedCornerShape(10.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = SignalColors.CoffeeDeep, contentColor = SignalColors.TextPrimary)
-                ) {
-                    Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("New", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                }
+            Text(strings.profilesTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
+            Button(
+                onClick = {
+                    editingProfile = null
+                    showManualDialog = true
+                },
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = SignalColors.CoffeeDeep, contentColor = SignalColors.TextPrimary)
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("New", fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        // Quick Import Bar: URI / QR Photo / Subscription
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            OutlinedButton(
+                onClick = { showImportDialog = true },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, SignalColors.Coffee.copy(alpha = 0.55f))
+            ) {
+                Icon(Icons.Rounded.ContentPaste, contentDescription = null, modifier = Modifier.size(15.dp), tint = SignalColors.Coffee)
+                Spacer(Modifier.width(4.dp))
+                Text("Import URI", color = SignalColors.Coffee, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+            OutlinedButton(
+                onClick = { qrImagePicker.launch("image/*") },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, SignalColors.BorderBright)
+            ) {
+                Icon(Icons.Rounded.Image, contentDescription = null, modifier = Modifier.size(15.dp), tint = SignalColors.Ice)
+                Spacer(Modifier.width(4.dp))
+                Text("QR Photo", fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = { showSubDialog = true },
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, SignalColors.BorderBright)
+            ) {
+                Icon(Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(15.dp), tint = SignalColors.Ice)
+                Spacer(Modifier.width(4.dp))
+                Text("Subscription", fontSize = 12.sp)
             }
         }
 
@@ -150,45 +209,125 @@ fun ProfilesScreen(
 
         Spacer(Modifier.height(10.dp))
 
-        // Direct resolver list file import card attached to the active profile workflow
-        BentoCard(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { onImportResolversFile() },
-            borderColor = SignalColors.Coffee.copy(alpha = 0.45f)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text("Resolver List (.txt)", color = SignalColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            // Direct resolver list file import card
+            item(key = "resolver_file_card") {
+                BentoCard(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onImportResolversFile() },
+                    borderColor = SignalColors.Coffee.copy(alpha = 0.45f)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Resolver List (.txt)", color = SignalColors.TextPrimary, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                            Text(
+                                "$candidateSourceName · $candidateCount IPs (auto-scanned on Connect)",
+                                color = SignalColors.TextSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                        Icon(Icons.Rounded.FolderOpen, contentDescription = "Import .txt", tint = SignalColors.Coffee, modifier = Modifier.size(20.dp))
+                    }
+                }
+            }
+
+            // Persistent Subscriptions Manager Section
+            if (subscriptions.isNotEmpty()) {
+                item(key = "subs_header") {
                     Text(
-                        "$candidateSourceName · $candidateCount IPs (auto-scanned on Connect)",
-                        color = SignalColors.TextSecondary,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace
+                        text = "SUBSCRIPTIONS (${subscriptions.size})",
+                        color = SignalColors.TextMuted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.7.sp
                     )
                 }
-                Icon(Icons.Rounded.FolderOpen, contentDescription = "Import .txt", tint = SignalColors.Coffee, modifier = Modifier.size(20.dp))
+                items(subscriptions, key = { "sub_${it.id}" }) { sub ->
+                    val refreshing = sub.id in refreshingSubIds
+                    BentoCard(modifier = Modifier.fillMaxWidth()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = sub.name,
+                                    color = SignalColors.TextPrimary,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                val ts = if (sub.lastUpdatedMs > 0L) dateFmt.format(Date(sub.lastUpdatedMs)) else "never"
+                                Text(
+                                    text = "${sub.profileCount} profile(s) · updated $ts",
+                                    color = SignalColors.TextSecondary,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                if (sub.lastError.isNotBlank()) {
+                                    Text(
+                                        text = sub.lastError,
+                                        color = SignalColors.Coral,
+                                        fontSize = 10.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                IconButton(
+                                    enabled = !refreshing,
+                                    onClick = {
+                                        onRefreshSubscription(sub.id) { res ->
+                                            res.onSuccess { n ->
+                                                Toast.makeText(ctx, "Refreshed ${sub.name} ($n profiles)", Toast.LENGTH_SHORT).show()
+                                            }.onFailure { err ->
+                                                Toast.makeText(ctx, err.message ?: "Refresh failed", Toast.LENGTH_LONG).show()
+                                            }
+                                        }
+                                    },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    if (refreshing) {
+                                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp, color = SignalColors.Coffee)
+                                    } else {
+                                        Icon(Icons.Rounded.Refresh, contentDescription = "Refresh", tint = SignalColors.Coffee, modifier = Modifier.size(17.dp))
+                                    }
+                                }
+                                IconButton(
+                                    onClick = { onDeleteSubscription(sub.id) },
+                                    modifier = Modifier.size(32.dp)
+                                ) {
+                                    Icon(Icons.Rounded.Delete, contentDescription = "Remove sub", tint = SignalColors.Coral, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
             }
-        }
 
-        Spacer(Modifier.height(10.dp))
-
-        if (profiles.isEmpty()) {
-            BentoCard(modifier = Modifier.fillMaxWidth()) {
-                Text("No ReiDns profiles yet", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SignalColors.TextPrimary)
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    "Deploy reidns-server on your VPS, copy the generated reidns:// URI, and tap URI above to import it.",
-                    color = SignalColors.TextSecondary,
-                    fontSize = 13.sp
-                )
-            }
-        } else {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (profiles.isEmpty()) {
+                item(key = "empty_profiles") {
+                    BentoCard(modifier = Modifier.fillMaxWidth()) {
+                        Text("No ReiDns profiles yet", fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SignalColors.TextPrimary)
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "Deploy reidns-server on your VPS, copy the generated reidns:// URI (or QR code), and import it above.",
+                            color = SignalColors.TextSecondary,
+                            fontSize = 13.sp
+                        )
+                    }
+                }
+            } else {
                 items(filtered, key = { it.id }) { p ->
                     val isActive = p.id == activeProfileId
                     BentoCard(
@@ -210,10 +349,20 @@ fun ProfilesScreen(
                                 if (isActive) {
                                     Icon(Icons.Rounded.CheckCircle, contentDescription = "Active", tint = SignalColors.Coffee, modifier = Modifier.size(18.dp))
                                 }
-                                Text(p.name, fontWeight = FontWeight.SemiBold, fontSize = 15.sp, color = SignalColors.TextPrimary)
+                                Text(
+                                    p.name,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 15.sp,
+                                    color = SignalColors.TextPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                             }
                             Row {
-                                IconButton(onClick = { copyText(ctx, "URI", p.uri) }, modifier = Modifier.size(32.dp)) {
+                                IconButton(onClick = { qrProfile = p }, modifier = Modifier.size(30.dp)) {
+                                    Icon(Icons.Rounded.QrCode2, contentDescription = "QR", tint = SignalColors.Coffee, modifier = Modifier.size(16.dp))
+                                }
+                                IconButton(onClick = { copyText(ctx, "URI", p.uri) }, modifier = Modifier.size(30.dp)) {
                                     Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy", tint = SignalColors.TextSecondary, modifier = Modifier.size(15.dp))
                                 }
                                 IconButton(
@@ -224,11 +373,11 @@ fun ProfilesScreen(
                                         }
                                         ctx.startActivity(Intent.createChooser(share, "Share ReiDns URI"))
                                     },
-                                    modifier = Modifier.size(32.dp)
+                                    modifier = Modifier.size(30.dp)
                                 ) {
                                     Icon(Icons.Rounded.Share, contentDescription = "Share", tint = SignalColors.TextSecondary, modifier = Modifier.size(15.dp))
                                 }
-                                IconButton(onClick = { onDuplicate(p.id) }, modifier = Modifier.size(32.dp)) {
+                                IconButton(onClick = { onDuplicate(p.id) }, modifier = Modifier.size(30.dp)) {
                                     Icon(Icons.Rounded.FileCopy, contentDescription = "Duplicate", tint = SignalColors.TextSecondary, modifier = Modifier.size(15.dp))
                                 }
                                 IconButton(
@@ -236,11 +385,11 @@ fun ProfilesScreen(
                                         editingProfile = p
                                         showManualDialog = true
                                     },
-                                    modifier = Modifier.size(32.dp)
+                                    modifier = Modifier.size(30.dp)
                                 ) {
                                     Icon(Icons.Rounded.Edit, contentDescription = "Edit", tint = SignalColors.TextSecondary, modifier = Modifier.size(15.dp))
                                 }
-                                IconButton(onClick = { deleteCandidate = p }, modifier = Modifier.size(32.dp)) {
+                                IconButton(onClick = { deleteCandidate = p }, modifier = Modifier.size(30.dp)) {
                                     Icon(Icons.Rounded.Delete, contentDescription = "Delete", tint = SignalColors.Coral, modifier = Modifier.size(15.dp))
                                 }
                             }
@@ -253,18 +402,87 @@ fun ProfilesScreen(
                             color = SignalColors.TextSecondary
                         )
                         Spacer(Modifier.height(8.dp))
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (p.hasPsk) {
+                                SignalBadge("PQ-PSK", SignalColors.Amber)
+                            }
                             SignalBadge(p.carrier.uppercase(), SignalColors.Ice)
                             SignalBadge(p.encoding.uppercase(), SignalColors.TextSecondary)
                             SignalBadge(p.mode.uppercase(), if (p.mode == "stealth") SignalColors.Amber else SignalColors.Coffee)
                             if (p.fingerprint.isNotBlank()) {
                                 SignalBadge("#${p.fingerprint}", SignalColors.TextMuted)
                             }
+                            if (!p.subscriptionId.isNullOrBlank()) {
+                                SignalBadge("SUB", SignalColors.TextMuted)
+                            }
                         }
                     }
                 }
             }
         }
+    }
+
+    // QR Code Share Dialog
+    if (qrProfile != null) {
+        val target = qrProfile!!
+        val qrBitmap = remember(target.uri) { QrUtils.generateQrBitmap(target.uri, 560) }
+        AlertDialog(
+            onDismissRequest = { qrProfile = null },
+            containerColor = SignalColors.Card,
+            title = {
+                Column {
+                    Text(target.name, fontWeight = FontWeight.Bold, fontSize = 16.sp, color = SignalColors.TextPrimary)
+                    Text(
+                        target.domains.joinToString(", "),
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = SignalColors.TextSecondary
+                    )
+                }
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    if (qrBitmap != null) {
+                        Surface(
+                            shape = RoundedCornerShape(16.dp),
+                            color = SignalColors.TextPrimary,
+                            border = BorderStroke(2.dp, SignalColors.Coffee.copy(alpha = 0.65f))
+                        ) {
+                            Box(modifier = Modifier.padding(10.dp)) {
+                                Image(
+                                    bitmap = qrBitmap.asImageBitmap(),
+                                    contentDescription = "ReiDns Profile QR",
+                                    modifier = Modifier
+                                        .size(220.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                )
+                            }
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        if (target.hasPsk) SignalBadge("V2·PQ-PSK", SignalColors.Amber)
+                        if (target.fingerprint.isNotBlank()) SignalBadge("#${target.fingerprint}", SignalColors.Coffee)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = { copyText(ctx, "ReiDns URI", target.uri) }) {
+                    Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Copy URI")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { qrProfile = null }) { Text("Close") }
+            }
+        )
     }
 
     if (deleteCandidate != null) {
@@ -348,19 +566,28 @@ fun ProfilesScreen(
     }
 
     if (showSubDialog) {
+        var subName by remember { mutableStateOf("") }
         var subUrl by remember { mutableStateOf("") }
         var loading by remember { mutableStateOf(false) }
         var errText by remember { mutableStateOf<String?>(null) }
         AlertDialog(
             onDismissRequest = { if (!loading) showSubDialog = false },
             containerColor = SignalColors.Card,
-            title = { Text("Import HTTPS Subscription") },
+            title = { Text("Add HTTPS Subscription") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Paste an https:// URL returning one or more reidns:// URIs (plain text or base64).",
+                        "Saved locally with 1-tap refresh. Supports plain text or base64 lists of reidns:// URIs.",
                         color = SignalColors.TextSecondary,
                         fontSize = 12.sp
+                    )
+                    OutlinedTextField(
+                        value = subName,
+                        onValueChange = { subName = it },
+                        label = { Text("Name (optional)") },
+                        singleLine = true,
+                        enabled = !loading,
+                        modifier = Modifier.fillMaxWidth()
                     )
                     OutlinedTextField(
                         value = subUrl,
@@ -401,17 +628,17 @@ fun ProfilesScreen(
                     onClick = {
                         loading = true
                         errText = null
-                        onImportSubscription(subUrl.trim()) { res ->
+                        onAddSubscription(subUrl.trim(), subName.trim()) { res ->
                             loading = false
                             res.onSuccess { cnt ->
                                 showSubDialog = false
-                                Toast.makeText(ctx, "Imported $cnt profile(s) from subscription", Toast.LENGTH_LONG).show()
+                                Toast.makeText(ctx, "Saved subscription ($cnt profile(s))", Toast.LENGTH_LONG).show()
                             }.onFailure { e ->
                                 errText = e.message ?: "Subscription fetch failed"
                             }
                         }
                     }
-                ) { Text("Fetch") }
+                ) { Text("Save & Fetch") }
             },
             dismissButton = {
                 TextButton(enabled = !loading, onClick = { showSubDialog = false }) { Text("Cancel") }
@@ -423,6 +650,7 @@ fun ProfilesScreen(
         val existing = editingProfile
         var name by remember(existing) { mutableStateOf(existing?.name.orEmpty()) }
         var pubkey by remember(existing) { mutableStateOf(existing?.pubkeyB64.orEmpty()) }
+        var psk by remember(existing) { mutableStateOf(existing?.pskB64.orEmpty()) }
         var domains by remember(existing) { mutableStateOf(existing?.domains?.joinToString(", ").orEmpty()) }
         var carrier by remember(existing) { mutableStateOf(existing?.carrier ?: "auto") }
         var encoding by remember(existing) { mutableStateOf(existing?.encoding ?: "base36") }
@@ -441,6 +669,7 @@ fun ProfilesScreen(
                     OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("Name") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = domains, onValueChange = { domains = it; errText = null }, label = { Text("Domain(s), comma-separated") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     OutlinedTextField(value = pubkey, onValueChange = { pubkey = it; errText = null }, label = { Text("Server Ed25519 Pubkey (base64url)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    OutlinedTextField(value = psk, onValueChange = { psk = it; errText = null }, label = { Text("Optional PQ-PSK (32B base64url)") }, singleLine = true, modifier = Modifier.fillMaxWidth())
                     if (errText != null) {
                         Text(errText!!, color = SignalColors.Coral, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     }
@@ -457,7 +686,7 @@ fun ProfilesScreen(
             },
             confirmButton = {
                 Button(onClick = {
-                    onSaveManual(existing?.id, name, pubkey, domains, carrier, encoding, mode)
+                    onSaveManual(existing?.id, name, pubkey, domains, carrier, encoding, mode, psk)
                         .onSuccess { showManualDialog = false }
                         .onFailure { errText = it.message ?: "Error" }
                 }) { Text("Save") }

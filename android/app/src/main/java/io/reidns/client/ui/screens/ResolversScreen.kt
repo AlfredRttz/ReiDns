@@ -66,8 +66,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.reidns.client.model.ALL_CARRIERS
 import io.reidns.client.model.AppSettings
+import io.reidns.client.model.DEFAULT_PUBLIC_RESOLVERS
+import io.reidns.client.model.PRIVACY_RESOLVERS
 import io.reidns.client.model.ProbeProgress
 import io.reidns.client.model.ProbeResult
+import io.reidns.client.model.REGIONAL_IRAN_RESOLVERS
+import io.reidns.client.ui.UiStrings
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.components.SignalBadge
 import io.reidns.client.ui.theme.SignalColors
@@ -79,6 +83,7 @@ private enum class ResultFilter(val label: String) {
 @Composable
 fun ResolversScreen(
     settings: AppSettings,
+    strings: UiStrings,
     activeResolvers: List<String>,
     candidateResolvers: List<String>,
     candidateSourceName: String,
@@ -92,6 +97,7 @@ fun ResolversScreen(
     onUseTopResolvers: (List<String>, Boolean) -> Unit,
     onApplyVerifiedAndConnect: (List<ProbeResult>) -> Int,
     onImportFile: (String, String, Boolean) -> Result<Int>,
+    onApplyPreset: (String, List<String>) -> Unit,
     onAddCandidates: (String, String?) -> Int,
     onRemoveCandidate: (String) -> Unit,
     onResetCandidates: () -> Unit,
@@ -161,7 +167,7 @@ fun ResolversScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text("Resolver Lab", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
+                Text(strings.resolverLabTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
                 Text(
                     text = "$candidateSourceName · ${candidateResolvers.size} IPs",
                     color = SignalColors.TextSecondary,
@@ -225,6 +231,41 @@ fun ResolversScreen(
                 Spacer(Modifier.width(4.dp))
                 Text("Defaults", fontSize = 12.sp)
             }
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        // Curated Resolver Presets Bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            FilterChip(
+                selected = candidateSourceName == "Global Anycast",
+                onClick = {
+                    onApplyPreset("Global Anycast", DEFAULT_PUBLIC_RESOLVERS)
+                    Toast.makeText(ctx, "Loaded ${DEFAULT_PUBLIC_RESOLVERS.size} Global Anycast DNS", Toast.LENGTH_SHORT).show()
+                },
+                label = { Text("Global (${DEFAULT_PUBLIC_RESOLVERS.size})", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+            )
+            FilterChip(
+                selected = candidateSourceName == "Privacy DNS",
+                onClick = {
+                    onApplyPreset("Privacy DNS", PRIVACY_RESOLVERS)
+                    Toast.makeText(ctx, "Loaded ${PRIVACY_RESOLVERS.size} Privacy DNS", Toast.LENGTH_SHORT).show()
+                },
+                label = { Text("Privacy (${PRIVACY_RESOLVERS.size})", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+            )
+            FilterChip(
+                selected = candidateSourceName == "Regional / Iran",
+                onClick = {
+                    onApplyPreset("Regional / Iran", REGIONAL_IRAN_RESOLVERS)
+                    Toast.makeText(ctx, "Loaded ${REGIONAL_IRAN_RESOLVERS.size} Regional DNS", Toast.LENGTH_SHORT).show()
+                },
+                label = { Text("Regional / Iran (${REGIONAL_IRAN_RESOLVERS.size})", fontSize = 10.sp, fontFamily = FontFamily.Monospace) }
+            )
         }
 
         Spacer(Modifier.height(8.dp))

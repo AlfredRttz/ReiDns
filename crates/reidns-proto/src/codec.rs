@@ -154,13 +154,21 @@ const B36_POW6: u64 = 2_176_782_336; // 36^6 < 2^32
 
 /// Bijective lowercase base36 encoding: prepends a `0x01` sentinel byte so leading `0x00`
 /// bytes are preserved identically across round-trips.
-/// Uses 32-bit big-endian limbs & base-36^6 chunking (~20x faster than byte-by-byte division).
+/// Uses 32-bit big-endian limbs & base-36^6 chunking with stack buffers for DNS-sized payloads
+/// (~20x faster than byte-by-byte division and zero intermediate heap allocations on hot path).
 pub fn encode_base36(input: &[u8]) -> String {
-    // Pack `[0x01, input...]` into big-endian `u32` limbs.
     let total_bytes = input.len() + 1;
     let first_len = ((total_bytes - 1) % 4) + 1;
     let num_limbs = (total_bytes + 3) / 4;
-    let mut limbs = Vec::with_capacity(num_limbs);
+
+    let mut stack_limbs = [0u32; 64];
+    let mut heap_limbs = Vec::new();
+    let limbs: &mut [u32] = if num_limbs <= stack_limbs.len() {
+        &mut stack_limbs[..num_limbs]
+    } else {
+        heap_limbs.resize(num_limbs, 0);
+        &mut heap_limbs
+    };
 
     let mut acc = 0x01u32;
     let mut pos = 0usize;
@@ -168,10 +176,12 @@ pub fn encode_base36(input: &[u8]) -> String {
         acc = (acc << 8) | (input[pos] as u32);
         pos += 1;
     }
-    limbs.push(acc);
+    limbs[0] = acc;
+    let mut lidx = 1usize;
     while pos < input.len() {
-        let v = u32::from_be_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
-        limbs.push(v);
+        limbs[lidx] =
+            u32::from_be_bytes([input[pos], input[pos + 1], input[pos + 2], input[pos + 3]]);
+        lidx += 1;
         pos += 4;
     }
 
@@ -193,13 +203,11 @@ pub fn encode_base36(input: &[u8]) -> String {
         start = first_nz;
         let mut r = rem as u32;
         if start < len {
-            // Emit exact 6 base36 digits (with leading zeros inside this block).
             for _ in 0..6 {
                 digits.push(B36_ALPHA[(r % 36) as usize]);
                 r /= 36;
             }
         } else {
-            // Final most-significant chunk: emit only significant digits (at least 1).
             while r > 0 {
                 digits.push(B36_ALPHA[(r % 36) as usize]);
                 r /= 36;
@@ -210,27 +218,69 @@ pub fn encode_base36(input: &[u8]) -> String {
         }
     }
     digits.reverse();
-    String::from_utf8(digits).expect("ascii base36")
+    // SAFETY: `digits` only contains ASCII bytes from `B36_ALPHA`.
+    unsafe { String::from_utf8_unchecked(digits) }
 }
 
 pub fn decode_base36(input: &str) -> Result<Vec<u8>> {
-    // Little-endian u32 limbs (push to end = O(1), zero Vec::insert(0) memmoves!).
-    let mut limbs: Vec<u32> = Vec::with_capacity((input.len() / 6) + 2);
-    limbs.push(0);
+    // Stack fast-path for standard DNS QNAMEs (<= 300 chars -> <= 64 u32 limbs -> zero limb heap allocs!).
+    let est_limbs = (input.len() / 6) + 2;
+    let mut stack_limbs = [0u32; 64];
+    let mut stack_len = 1usize;
+    let mut heap_limbs: Vec<u32> = Vec::new();
+    let mut use_heap = est_limbs > stack_limbs.len();
+    if use_heap {
+        heap_limbs.reserve(est_limbs);
+        heap_limbs.push(0);
+    }
+
     let mut saw_char = false;
     let mut chunk_val: u64 = 0;
     let mut chunk_mul: u64 = 1;
     let mut chunk_cnt: u8 = 0;
 
-    let mul_add = |limbs: &mut Vec<u32>, mul: u64, add: u64| {
+    let mul_add = |use_heap: &mut bool,
+                   stack_limbs: &mut [u32; 64],
+                   stack_len: &mut usize,
+                   heap_limbs: &mut Vec<u32>,
+                   mul: u64,
+                   add: u64| {
         let mut carry = add;
-        for limb in limbs.iter_mut() {
+        if !*use_heap {
+            for limb in stack_limbs[..*stack_len].iter_mut() {
+                let cur = (*limb as u64) * mul + carry;
+                *limb = cur as u32;
+                carry = cur >> 32;
+            }
+            while carry > 0 {
+                if *stack_len < stack_limbs.len() {
+                    stack_limbs[*stack_len] = carry as u32;
+                    *stack_len += 1;
+                    carry >>= 32;
+                } else {
+                    heap_limbs.extend_from_slice(&stack_limbs[..*stack_len]);
+                    *use_heap = true;
+                    break;
+                }
+            }
+        }
+        if *use_heap {
+            while carry > 0 {
+                heap_limbs.push(carry as u32);
+                carry >>= 32;
+            }
+        }
+    };
+
+    let mul_add_heap = |heap_limbs: &mut Vec<u32>, mul: u64, add: u64| {
+        let mut carry = add;
+        for limb in heap_limbs.iter_mut() {
             let cur = (*limb as u64) * mul + carry;
             *limb = cur as u32;
             carry = cur >> 32;
         }
         while carry > 0 {
-            limbs.push(carry as u32);
+            heap_limbs.push(carry as u32);
             carry >>= 32;
         }
     };
@@ -250,22 +300,49 @@ pub fn decode_base36(input: &str) -> Result<Vec<u8>> {
         chunk_mul *= 36;
         chunk_cnt += 1;
         if chunk_cnt == 6 {
-            mul_add(&mut limbs, chunk_mul, chunk_val);
+            if use_heap {
+                mul_add_heap(&mut heap_limbs, chunk_mul, chunk_val);
+            } else {
+                mul_add(
+                    &mut use_heap,
+                    &mut stack_limbs,
+                    &mut stack_len,
+                    &mut heap_limbs,
+                    chunk_mul,
+                    chunk_val,
+                );
+            }
             chunk_val = 0;
             chunk_mul = 1;
             chunk_cnt = 0;
         }
     }
     if chunk_cnt > 0 {
-        mul_add(&mut limbs, chunk_mul, chunk_val);
+        if use_heap {
+            mul_add_heap(&mut heap_limbs, chunk_mul, chunk_val);
+        } else {
+            mul_add(
+                &mut use_heap,
+                &mut stack_limbs,
+                &mut stack_len,
+                &mut heap_limbs,
+                chunk_mul,
+                chunk_val,
+            );
+        }
     }
     if !saw_char {
         return Err(Error::InvalidEncoding("empty base36 input"));
     }
 
-    // Convert little-endian limbs back to big-endian bytes without leading zeros.
-    let mut bytes = Vec::with_capacity(limbs.len() * 4);
-    for &limb in limbs.iter().rev() {
+    let limbs_slice: &[u32] = if use_heap {
+        &heap_limbs
+    } else {
+        &stack_limbs[..stack_len]
+    };
+
+    let mut bytes = Vec::with_capacity(limbs_slice.len() * 4);
+    for &limb in limbs_slice.iter().rev() {
         bytes.extend_from_slice(&limb.to_be_bytes());
     }
     let first_nz = bytes
@@ -275,7 +352,8 @@ pub fn decode_base36(input: &str) -> Result<Vec<u8>> {
     if bytes[first_nz] != 0x01 {
         return Err(Error::InvalidEncoding("invalid base36 sentinel"));
     }
-    Ok(bytes[first_nz + 1..].to_vec())
+    bytes.drain(..=first_nz);
+    Ok(bytes)
 }
 
 #[cfg(test)]

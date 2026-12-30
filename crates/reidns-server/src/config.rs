@@ -29,6 +29,10 @@ pub struct ServerConfig {
     pub enable_compression: bool,
     pub enable_fec: bool,
     pub stats_interval_secs: u64,
+    /// Optional 256-bit Pre-Shared Key (base64url, 32 bytes) for post-quantum confidentiality
+    /// and constant-time Hello authentication against active scanners.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub psk: Option<String>,
 }
 
 impl Default for ServerConfig {
@@ -52,6 +56,7 @@ impl Default for ServerConfig {
             enable_compression: true,
             enable_fec: true,
             stats_interval_secs: 30,
+            psk: None,
         }
     }
 }
@@ -76,7 +81,25 @@ impl ServerConfig {
         if cfg.max_streams_per_session == 0 {
             cfg.max_streams_per_session = 256;
         }
+        let _ = cfg.psk_bytes()?;
         Ok(cfg)
+    }
+
+    pub fn psk_bytes(&self) -> Result<Option<[u8; 32]>, String> {
+        let Some(ref raw) = self.psk else {
+            return Ok(None);
+        };
+        let t = raw.trim();
+        if t.is_empty() {
+            return Ok(None);
+        }
+        let decoded = URL_SAFE_NO_PAD
+            .decode(t)
+            .map_err(|_| "invalid base64url psk in config".to_string())?;
+        let arr: [u8; 32] = decoded
+            .try_into()
+            .map_err(|_| "psk must decode to 32 bytes".to_string())?;
+        Ok(Some(arr))
     }
 
     pub fn label_encoding(&self) -> LabelEncoding {
@@ -107,6 +130,7 @@ impl ServerConfig {
             carrier: None,
             encoding: self.label_encoding(),
             mode: "speed".into(),
+            psk: self.psk_bytes().ok().flatten(),
         }
     }
 }

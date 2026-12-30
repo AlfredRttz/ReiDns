@@ -1,12 +1,15 @@
 package io.reidns.client.ui
 
 import android.app.Application
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import io.reidns.client.BuildConfig
 import io.reidns.client.ReiDnsApp
 import io.reidns.client.model.ALL_CARRIERS
 import io.reidns.client.model.AppEntry
@@ -19,9 +22,14 @@ import io.reidns.client.model.ProbeResult
 import io.reidns.client.model.ResolverPoolEntry
 import io.reidns.client.model.SelfTestReport
 import io.reidns.client.model.ServerProfile
+import io.reidns.client.model.SubscriptionItem
 import io.reidns.client.model.Telemetry
 import io.reidns.client.nativebridge.ReiDnsNative
 import io.reidns.client.service.ReiDnsService
+import io.reidns.client.update.InstallLaunchOutcome
+import io.reidns.client.update.UpdateManager
+import io.reidns.client.update.UpdateUiState
+import io.reidns.client.util.QrUtils
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -33,7 +41,11 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 class MainViewModel(application: Application) : AndroidViewModel(application) {
@@ -41,6 +53,12 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _profiles = MutableStateFlow(repo.loadProfiles())
     val profiles: StateFlow<List<ServerProfile>> = _profiles.asStateFlow()
+
+    private val _subscriptions = MutableStateFlow(repo.loadSubscriptions())
+    val subscriptions: StateFlow<List<SubscriptionItem>> = _subscriptions.asStateFlow()
+
+    private val _refreshingSubIds = MutableStateFlow<Set<String>>(emptySet())
+    val refreshingSubIds: StateFlow<Set<String>> = _refreshingSubIds.asStateFlow()
 
     private val _activeProfileId = MutableStateFlow(
         repo.loadActiveProfileId() ?: _profiles.value.firstOrNull()?.id
@@ -95,8 +113,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _testingHealth = MutableStateFlow(false)
     val testingHealth: StateFlow<Boolean> = _testingHealth.asStateFlow()
 
+    private val _updateState = MutableStateFlow(UpdateUiState())
+    val updateState: StateFlow<UpdateUiState> = _updateState.asStateFlow()
+
     private val _nativeVersion = MutableStateFlow(
-        if (ReiDnsNative.loaded) runCatching { ReiDnsNative.nativeVersion() }.getOrDefault("0.2.0")
+        if (ReiDnsNative.loaded) runCatching { ReiDnsNative.nativeVersion() }.getOrDefault("0.8.0")
         else "unavailable"
     )
     val nativeVersion: StateFlow<String> = _nativeVersion.asStateFlow()
@@ -106,6 +127,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var lastLogId = 0L
     private var lastSavedGood = ""
     private var probeJob: Job? = null
+    private var updateJob: Job? = null
 
     init {
         viewModelScope.launch(Dispatchers.IO) {
@@ -132,6 +154,105 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 delay(700L)
             }
         }
+        // Quietly check GitHub releases on launch (at most once every 6 hours) if enabled.
+        if (_settings.value.autoCheckUpdates) {
+            val elapsed = System.currentTimeMillis() - repo.loadLastUpdateCheckMs()
+            if (elapsed >= 6L * 3600L * 1000L) {
+                checkForUpdates(manual = false)
+            }
+        }
+    }
+
+    fun checkForUpdates(manual: Boolean = true) {
+        if (_updateState.value.checking || _updateState.value.downloading) return
+        _updateState.value = _updateState.value.copy(
+            checking = true,
+            error = if (manual) null else _updateState.value.error,
+            upToDate = false
+        )
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = UpdateManager.checkLatestRelease(
+                currentVersionCode = BuildConfig.VERSION_CODE,
+                currentVersionName = BuildConfig.VERSION_NAME
+            )
+            repo.saveLastUpdateCheckMs(System.currentTimeMillis())
+            res.onSuccess { info ->
+                _updateState.value = _updateState.value.copy(
+                    checking = false,
+                    available = info,
+                    upToDate = manual && info == null,
+                    error = null,
+                    dismissedTag = if (manual) "" else _updateState.value.dismissedTag
+                )
+            }.onFailure { err ->
+                _updateState.value = _updateState.value.copy(
+                    checking = false,
+                    upToDate = false,
+                    error = if (manual) (err.message ?: "Update check failed") else null
+                )
+            }
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        val tag = _updateState.value.available?.tagName ?: return
+        _updateState.value = _updateState.value.copy(dismissedTag = tag)
+    }
+
+    fun downloadAndInstallUpdate(
+        context: Context,
+        onOutcome: (InstallLaunchOutcome, String?) -> Unit
+    ) {
+        val info = _updateState.value.available ?: return
+        val existingPath = _updateState.value.readyApkPath
+        if (!existingPath.isNullOrBlank() && File(existingPath).exists()) {
+            val out = UpdateManager.launchApkInstaller(context, File(existingPath))
+            onOutcome(out, null)
+            return
+        }
+        if (_updateState.value.downloading) return
+        updateJob?.cancel()
+        _updateState.value = _updateState.value.copy(
+            downloading = true,
+            verifying = false,
+            downloadedBytes = 0L,
+            totalBytes = info.apkSizeBytes,
+            error = null
+        )
+        updateJob = viewModelScope.launch(Dispatchers.IO) {
+            val res = UpdateManager.downloadAndVerifyApk(
+                context = context.applicationContext,
+                info = info,
+                onProgress = { dl, tot ->
+                    _updateState.value = _updateState.value.copy(
+                        downloadedBytes = dl,
+                        totalBytes = tot
+                    )
+                },
+                onVerifying = {
+                    _updateState.value = _updateState.value.copy(verifying = true)
+                }
+            )
+            withContext(Dispatchers.Main) {
+                res.onSuccess { file ->
+                    _updateState.value = _updateState.value.copy(
+                        downloading = false,
+                        verifying = false,
+                        readyApkPath = file.absolutePath,
+                        error = null
+                    )
+                    val out = UpdateManager.launchApkInstaller(context, file)
+                    onOutcome(out, null)
+                }.onFailure { err ->
+                    _updateState.value = _updateState.value.copy(
+                        downloading = false,
+                        verifying = false,
+                        error = err.message ?: "Download failed"
+                    )
+                    onOutcome(InstallLaunchOutcome.FAILED, err.message)
+                }
+            }
+        }
     }
 
     fun activeProfile(): ServerProfile? {
@@ -144,7 +265,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         repo.saveActiveProfileId(id)
     }
 
-    fun importUri(rawUri: String, nameHint: String? = null): Result<ServerProfile> {
+    fun importUri(
+        rawUri: String,
+        nameHint: String? = null,
+        subscriptionId: String? = null
+    ): Result<ServerProfile> {
         val trimmed = rawUri.trim()
         val parsed = if (ReiDnsNative.loaded) {
             parseUriNative(trimmed)
@@ -159,6 +284,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         val domArr = parsed.optJSONArray("domains") ?: JSONArray()
         val domains = List(domArr.length()) { domArr.optString(it) }.filter { it.isNotBlank() }
+        val pskB64 = parsed.optString("psk_b64", "")
+        val hasPsk = parsed.optBoolean("has_psk", pskB64.isNotBlank())
         val profile = ServerProfile(
             id = UUID.randomUUID().toString(),
             name = nameHint?.takeIf { it.isNotBlank() } ?: domains.firstOrNull() ?: "ReiDns Server",
@@ -168,7 +295,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             fingerprint = parsed.optString("fingerprint", ""),
             carrier = parsed.optString("carrier", "auto"),
             encoding = parsed.optString("encoding", "base36"),
-            mode = parsed.optString("mode", "speed")
+            mode = parsed.optString("mode", "speed"),
+            hasPsk = hasPsk,
+            pskB64 = pskB64,
+            subscriptionId = subscriptionId
         )
         val updated = _profiles.value + profile
         _profiles.value = updated
@@ -179,9 +309,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return Result.success(profile)
     }
 
+    fun importQrImage(context: Context, imageUri: Uri, onDone: (Result<ServerProfile>) -> Unit) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val res = QrUtils.decodeQrFromUri(context, imageUri).mapCatching { text ->
+                val uriLine = text.lineSequence()
+                    .map { it.trim() }
+                    .firstOrNull { it.startsWith("reidns://") }
+                    ?: throw IllegalArgumentException("QR code does not contain a reidns:// URI")
+                importUri(uriLine).getOrThrow()
+            }
+            withContext(Dispatchers.Main) { onDone(res) }
+        }
+    }
+
     fun duplicateProfile(id: String) {
         val src = _profiles.value.firstOrNull { it.id == id } ?: return
-        val copy = src.copy(id = UUID.randomUUID().toString(), name = "${src.name} (Copy)")
+        val copy = src.copy(
+            id = UUID.randomUUID().toString(),
+            name = "${src.name} (Copy)",
+            subscriptionId = null
+        )
         val updated = _profiles.value + copy
         _profiles.value = updated
         repo.saveProfiles(updated)
@@ -194,7 +341,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         domainsCsv: String,
         carrier: String,
         encoding: String,
-        mode: String
+        mode: String,
+        pskB64: String = ""
     ): Result<ServerProfile> {
         val domains = domainsCsv.split(',', '\n', ' ')
             .map { it.trim().trim('.').lowercase() }
@@ -206,6 +354,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (pk.isEmpty()) {
             return Result.failure(IllegalArgumentException("Enter the server Ed25519 public key"))
         }
+        val cleanPsk = pskB64.trim()
         val uri = if (ReiDnsNative.loaded) {
             val inp = JSONObject().apply {
                 put("pubkey_b64", pk)
@@ -213,16 +362,22 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 put("carrier", carrier)
                 put("encoding", encoding)
                 put("mode", mode)
+                if (cleanPsk.isNotEmpty()) put("psk_b64", cleanPsk)
             }.toString()
             ReiDnsNative.nativeBuildUri(inp)
         } else {
-            "reidns://$pk@${domains.joinToString(",")}?v=1&mode=$mode&carrier=$carrier&enc=$encoding"
+            val pskSuffix = if (cleanPsk.isNotEmpty()) "&psk=$cleanPsk" else ""
+            val ver = if (cleanPsk.isNotEmpty()) 2 else 1
+            "reidns://$pk@${domains.joinToString(",")}?v=$ver&mode=$mode&carrier=$carrier&enc=$encoding$pskSuffix"
         }
         if (uri.isBlank()) {
-            return Result.failure(IllegalArgumentException("Invalid pubkey (must be 32-byte base64url)"))
+            return Result.failure(
+                IllegalArgumentException("Invalid key (Ed25519 pubkey & optional PSK must be 32-byte base64url)")
+            )
         }
         val summary = if (ReiDnsNative.loaded) parseUriNative(uri) else parseUriFallback(uri)
         val fp = summary?.optString("fingerprint", "") ?: ""
+        val existingSubId = _profiles.value.firstOrNull { it.id == existingId }?.subscriptionId
         val profile = ServerProfile(
             id = existingId ?: UUID.randomUUID().toString(),
             name = name.ifBlank { domains.first() },
@@ -232,7 +387,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             fingerprint = fp,
             carrier = carrier,
             encoding = encoding,
-            mode = mode
+            mode = mode,
+            hasPsk = cleanPsk.isNotEmpty(),
+            pskB64 = cleanPsk,
+            subscriptionId = existingSubId
         )
         val updated = if (existingId != null) {
             _profiles.value.map { if (it.id == existingId) profile else it }
@@ -254,38 +412,67 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun updateSettings(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(_settings.value)
-        _settings.value = updated
-        repo.saveSettings(updated)
-    }
-
-    fun pinResolver(addr: String) {
-        if (ReiDnsNative.loaded && addr.isNotBlank()) {
-            ReiDnsNative.nativePinResolver(addr)
-        }
-    }
-
-    /** Fetches an HTTPS subscription link containing `reidns://` URI(s) or base64-encoded lines. */
-    fun importSubscription(rawUrl: String, onDone: (Result<Int>) -> Unit) {
+    /** Adds or updates a persistent HTTPS subscription and fetches its profiles cleanly. */
+    fun addAndFetchSubscription(
+        rawUrl: String,
+        nameHint: String,
+        onDone: (Result<Int>) -> Unit
+    ) {
         val urlStr = rawUrl.trim()
-        if (!urlStr.startsWith("https://", ignoreCase = true) && !urlStr.startsWith("http://", ignoreCase = true)) {
+        if (!urlStr.startsWith("https://", ignoreCase = true) &&
+            !urlStr.startsWith("http://", ignoreCase = true)
+        ) {
             onDone(Result.failure(IllegalArgumentException("Enter an http:// or https:// subscription URL")))
             return
         }
+        val existing = _subscriptions.value.firstOrNull { it.url == urlStr }
+        val hostFallback = runCatching { java.net.URL(urlStr).host }.getOrDefault("Subscription")
+        val sub = existing ?: SubscriptionItem(
+            id = UUID.randomUUID().toString(),
+            name = nameHint.trim().ifBlank { hostFallback },
+            url = urlStr
+        )
+        if (existing == null) {
+            val next = _subscriptions.value + sub
+            _subscriptions.value = next
+            repo.saveSubscriptions(next)
+        }
+        refreshSubscription(sub.id, onDone)
+    }
+
+    fun refreshSubscription(subId: String, onDone: (Result<Int>) -> Unit = {}) {
+        val sub = _subscriptions.value.firstOrNull { it.id == subId } ?: run {
+            onDone(Result.failure(IllegalArgumentException("Subscription not found")))
+            return
+        }
+        if (subId in _refreshingSubIds.value) return
+        _refreshingSubIds.value = _refreshingSubIds.value + subId
         viewModelScope.launch(Dispatchers.IO) {
             val result = runCatching {
-                val conn = (java.net.URL(urlStr).openConnection() as java.net.HttpURLConnection).apply {
-                    connectTimeout = 8000
-                    readTimeout = 8000
+                val conn = (java.net.URL(sub.url).openConnection() as java.net.HttpURLConnection).apply {
+                    connectTimeout = 9_000
+                    readTimeout = 9_000
                     requestMethod = "GET"
-                    setRequestProperty("User-Agent", "ReiDns/0.6")
+                    setRequestProperty("User-Agent", "ReiDns-Android/${BuildConfig.VERSION_NAME}")
                 }
                 val code = conn.responseCode
                 if (code !in 200..299) {
                     throw IllegalStateException("HTTP $code")
                 }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }.trim()
+                // Cap subscription body to 512 KiB to guard memory safely.
+                val bytes = conn.inputStream.use { inp ->
+                    val buf = java.io.ByteArrayOutputStream()
+                    val chunk = ByteArray(8192)
+                    var total = 0
+                    while (total < 512 * 1024) {
+                        val n = inp.read(chunk)
+                        if (n <= 0) break
+                        buf.write(chunk, 0, n)
+                        total += n
+                    }
+                    buf.toByteArray()
+                }
+                val body = String(bytes, Charsets.UTF_8).trim()
                 val decoded = if (body.contains("reidns://")) {
                     body
                 } else {
@@ -301,16 +488,100 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 if (uris.isEmpty()) {
                     throw IllegalArgumentException("No reidns:// links found in subscription")
                 }
-                var added = 0
-                for (u in uris) {
-                    if (importUri(u).isSuccess) added++
+
+                // Build updated profiles for this subscription while preserving active selection if URI still exists.
+                val prevActiveUri = activeProfile()?.uri
+                val parsedProfiles = mutableListOf<ServerProfile>()
+                for ((idx, u) in uris.withIndex()) {
+                    val parsed = if (ReiDnsNative.loaded) parseUriNative(u) else parseUriFallback(u)
+                    if (parsed == null || !parsed.optBoolean("valid", false)) continue
+                    val domArr = parsed.optJSONArray("domains") ?: JSONArray()
+                    val domains = List(domArr.length()) { domArr.optString(it) }.filter { it.isNotBlank() }
+                    val pskB64 = parsed.optString("psk_b64", "")
+                    val hasPsk = parsed.optBoolean("has_psk", pskB64.isNotBlank())
+                    val baseName = if (uris.size > 1) "${sub.name} #${idx + 1}" else domains.firstOrNull() ?: sub.name
+                    parsedProfiles.add(
+                        ServerProfile(
+                            id = UUID.randomUUID().toString(),
+                            name = baseName,
+                            uri = u,
+                            domains = domains,
+                            pubkeyB64 = parsed.optString("pubkey_b64", ""),
+                            fingerprint = parsed.optString("fingerprint", ""),
+                            carrier = parsed.optString("carrier", "auto"),
+                            encoding = parsed.optString("encoding", "base36"),
+                            mode = parsed.optString("mode", "speed"),
+                            hasPsk = hasPsk,
+                            pskB64 = pskB64,
+                            subscriptionId = sub.id
+                        )
+                    )
                 }
-                if (added == 0) {
+                if (parsedProfiles.isEmpty()) {
                     throw IllegalArgumentException("Subscription contained invalid reidns:// links")
                 }
-                added
+                val kept = _profiles.value.filterNot { it.subscriptionId == sub.id }
+                val merged = kept + parsedProfiles
+                _profiles.value = merged
+                repo.saveProfiles(merged)
+
+                if (prevActiveUri != null) {
+                    val matching = merged.firstOrNull { it.uri == prevActiveUri }
+                    if (matching != null) {
+                        selectProfile(matching.id)
+                    } else if (_activeProfileId.value.isNullOrBlank() || merged.none { it.id == _activeProfileId.value }) {
+                        selectProfile(merged.first().id)
+                    }
+                } else if (_activeProfileId.value.isNullOrBlank()) {
+                    selectProfile(parsedProfiles.first().id)
+                }
+
+                val updatedSub = sub.copy(
+                    profileCount = parsedProfiles.size,
+                    lastUpdatedMs = System.currentTimeMillis(),
+                    lastError = ""
+                )
+                val updatedSubs = _subscriptions.value.map { if (it.id == sub.id) updatedSub else it }
+                _subscriptions.value = updatedSubs
+                repo.saveSubscriptions(updatedSubs)
+                parsedProfiles.size
             }
+            if (result.isFailure) {
+                val errMsg = result.exceptionOrNull()?.message ?: "Refresh failed"
+                val updatedSubs = _subscriptions.value.map {
+                    if (it.id == sub.id) it.copy(lastError = errMsg) else it
+                }
+                _subscriptions.value = updatedSubs
+                repo.saveSubscriptions(updatedSubs)
+            }
+            _refreshingSubIds.value = _refreshingSubIds.value - subId
             withContext(Dispatchers.Main) { onDone(result) }
+        }
+    }
+
+    fun deleteSubscription(subId: String, removeProfiles: Boolean = true) {
+        val nextSubs = _subscriptions.value.filterNot { it.id == subId }
+        _subscriptions.value = nextSubs
+        repo.saveSubscriptions(nextSubs)
+        if (removeProfiles) {
+            val nextProfiles = _profiles.value.filterNot { it.subscriptionId == subId }
+            _profiles.value = nextProfiles
+            repo.saveProfiles(nextProfiles)
+            if (nextProfiles.none { it.id == _activeProfileId.value }) {
+                selectProfile(nextProfiles.firstOrNull()?.id ?: "")
+            }
+        }
+    }
+
+    fun updateSettings(transform: (AppSettings) -> AppSettings) {
+        val updated = transform(_settings.value)
+        _settings.value = updated
+        repo.saveSettings(updated)
+    }
+
+    fun pinResolver(addr: String) {
+        if (ReiDnsNative.loaded && addr.isNotBlank()) {
+            ReiDnsNative.nativePinResolver(addr)
         }
     }
 
@@ -337,6 +608,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun applyResolverPreset(label: String, list: List<String>) {
+        val clean = list.distinct()
+        _candidateResolvers.value = clean
+        _candidateSourceName.value = label
+        repo.saveCandidateResolvers(clean, label)
+        val initialActive = clean.take(12)
+        _activeResolvers.value = initialActive
+        repo.saveActiveResolvers(initialActive)
+    }
+
     fun addCandidateResolvers(raw: String, sourceLabel: String? = null): Int {
         val added = io.reidns.client.data.PreferencesRepo.parseResolverText(raw)
         if (added.isEmpty()) return 0
@@ -348,11 +629,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return added.size
     }
 
-    /**
-     * Replaces the candidate pool from an imported `.txt` file (supports 70-5000+ resolvers),
-     * clears stale 1-IP pins so the engine immediately uses the imported list, and optionally
-     * starts live scanning right away.
-     */
     fun importResolversFromFile(
         raw: String,
         fileName: String,
@@ -367,7 +643,6 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _candidateResolvers.value = finalList
         _candidateSourceName.value = fileName
         repo.saveCandidateResolvers(finalList, fileName)
-        // Clear any old single-IP pin so Connect and Multi-AIMD immediately use the imported file!
         val initialActive = finalList.take(24)
         _activeResolvers.value = initialActive
         repo.saveActiveResolvers(initialActive)
@@ -387,8 +662,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun resetCandidateResolvers() {
         _candidateResolvers.value = DEFAULT_PUBLIC_RESOLVERS
-        _candidateSourceName.value = "Built-in defaults"
-        repo.saveCandidateResolvers(DEFAULT_PUBLIC_RESOLVERS, "Built-in defaults")
+        _candidateSourceName.value = "Global Anycast"
+        repo.saveCandidateResolvers(DEFAULT_PUBLIC_RESOLVERS, "Global Anycast")
     }
 
     fun applyVerifiedAndConnect(results: List<ProbeResult>, maxCount: Int = 24): Int {
@@ -521,6 +796,46 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _logs.value = emptyList()
     }
 
+    /**
+     * Builds a sanitized diagnostics report (safe to share for bug reports: never includes
+     * private keys, PSK secrets, or subscription URLs).
+     */
+    fun buildDiagnosticsReport(): String {
+        val t = _telemetry.value
+        val s = _settings.value
+        val st = _selfTest.value
+        val p = activeProfile()
+        val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US)
+        return buildString {
+            appendLine("=== ReiDns Diagnostics Bundle ===")
+            appendLine("Timestamp: ${fmt.format(Date())}")
+            appendLine("App: v${BuildConfig.VERSION_NAME} (build #${BuildConfig.VERSION_CODE}) · Core: v${_nativeVersion.value}")
+            appendLine("Android: API ${Build.VERSION.SDK_INT} (${Build.SUPPORTED_ABIS.joinToString(",")})")
+            appendLine("Mode: ${s.tunnelMode.label} · TrafficProfile: ${s.trafficProfile.id} · IranSafe: ${s.iranSafe} · TCP/53: ${s.tcpDns}")
+            appendLine("Profile: ${p?.name ?: "none"} · fp=#${p?.fingerprint.orEmpty()} · pq_psk=${p?.hasPsk ?: false}")
+            appendLine("State: ${t.state} (${t.connectProgress}% ${t.connectStage}) · verified=${t.transferVerified}")
+            appendLine("Crypto: ${t.cryptoSuite.ifBlank { "n/a" }} (ratchet_epoch=${t.rekeyEpochs}) · Ext256=${t.extWindow}")
+            appendLine("Link: ${t.activeResolver} · carrier=${t.activeCarrier} · ${t.transport} · Q${t.qnameCap}/${t.effectiveMaxDown}B · pipe=${t.activePipeline}")
+            appendLine("Metrics: rtt=${t.rttMs}ms rto=${t.rtoMs}ms ping=${t.serverPingMs}ms loss=${String.format("%.1f%%", t.lossPct)} ok=${t.okRatioPct}% rt=${t.retransmits} fec=${t.fecRecovered}")
+            appendLine("Pool: verified=${t.verifiedResolvers} healthy=${t.healthyResolvers}/${t.totalResolvers} candidates=${t.candidateCount}")
+            if (st != null) {
+                appendLine("SelfTest: dns=${st.dnsOk}(${st.dnsRttMs}ms) http=${st.httpOk}(${st.httpStatus}/${st.httpRttMs}ms)")
+            }
+            if (t.lastError.isNotBlank()) {
+                appendLine("LastError: ${t.lastError}")
+            }
+            appendLine()
+            appendLine("--- Recent Logs (${_logs.value.size}) ---")
+            val logFmt = SimpleDateFormat("HH:mm:ss", Locale.US)
+            _logs.value.takeLast(120).forEach { item ->
+                val cleanMsg = item.msg
+                    .replace(Regex("""psk=[A-Za-z0-9_-]+"""), "psk=<redacted>")
+                    .replace(Regex("""https?://\S+"""), "<url-redacted>")
+                appendLine("${logFmt.format(Date(item.tsMs))} [${item.level}/${item.tag}] $cleanMsg")
+            }
+        }
+    }
+
     fun startTunnel() {
         _selfTest.value = null
         ReiDnsService.start(getApplication())
@@ -600,9 +915,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (!uri.startsWith("reidns://") || !uri.contains("@")) return null
         val noScheme = uri.removePrefix("reidns://")
         val auth = noScheme.substringBefore("?")
+        val query = noScheme.substringAfter("?", "")
         val pk = auth.substringBefore("@")
         val doms = auth.substringAfter("@").split(",").filter { it.isNotBlank() }
         if (pk.isBlank() || doms.isEmpty()) return null
+        val psk = query.split('&')
+            .firstOrNull { it.startsWith("psk=") }
+            ?.substringAfter("psk=")
+            .orEmpty()
         return JSONObject().apply {
             put("valid", true)
             put("pubkey_b64", pk)
@@ -611,6 +931,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             put("carrier", "auto")
             put("encoding", "base36")
             put("mode", "speed")
+            put("has_psk", psk.isNotBlank())
+            put("psk_b64", psk)
         }
     }
 
@@ -627,7 +949,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         rttMs = e.optInt("rtt_ms", 0),
                         lossPct = e.optDouble("loss_pct", 0.0),
                         qnameCap = e.optInt("qname_cap", 101),
-                        maxDown = e.optInt("max_down", 1232),
+                        maxDown = e.optInt("max_down", 1400),
                         pacerMs = e.optInt("pacer_ms", 0),
                         locked = e.optBoolean("locked", false),
                         verified = e.optBoolean("verified", false),
@@ -638,6 +960,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
         Telemetry(
             state = o.optString("state", "idle"),
+            connectProgress = o.optInt("connect_progress", 0),
+            connectStage = o.optString("connect_stage", "idle"),
+            transferVerified = o.optBoolean("transfer_verified", false),
+            trafficProfile = o.optString("traffic_profile", "turbo"),
+            serverPingMs = o.optInt("server_ping_ms", 0),
             connectedSinceMs = o.optLong("connected_since_ms", 0L),
             activeResolver = o.optString("active_resolver", ""),
             activeCarrier = o.optString("active_carrier", ""),
@@ -658,7 +985,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             activeStreams = o.optLong("active_streams", 0L),
             totalStreams = o.optLong("total_streams", 0L),
             reconnects = o.optLong("reconnects", 0L),
-            effectiveMaxDown = o.optInt("effective_max_down", 1232),
+            effectiveMaxDown = o.optInt("effective_max_down", 1400),
             activePipeline = o.optInt("active_pipeline", 0),
             dnsErrors = o.optLong("dns_errors", 0L),
             truncatedReplies = o.optLong("truncated_replies", 0L),
@@ -667,6 +994,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             candidateCount = o.optInt("candidate_count", 0),
             standbyResolvers = o.optInt("standby_resolvers", 0),
             transport = o.optString("transport", "UDP"),
+            cryptoSuite = o.optString("crypto_suite", ""),
+            rekeyEpochs = o.optInt("rekey_epochs", 0),
             extWindow = o.optBoolean("ext_window", false),
             qnameCap = o.optInt("qname_cap", 101),
             pacerMs = o.optInt("pacer_ms", 0),
@@ -679,6 +1008,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private fun parseSelfTest(raw: String): SelfTestReport = runCatching {
         val o = JSONObject(raw)
         SelfTestReport(
+            tunnelPingMs = o.optInt("tunnel_ping_ms", 0),
             dnsOk = o.optBoolean("dns_ok", false),
             dnsRttMs = o.optInt("dns_rtt_ms", 0),
             dnsServer = o.optString("dns_server", ""),

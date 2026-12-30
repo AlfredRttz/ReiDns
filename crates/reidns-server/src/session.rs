@@ -3,14 +3,15 @@ use ed25519_dalek::SigningKey;
 use rand_core::{OsRng, RngCore};
 use reidns_proto::arq::{RecvTracker, SendTracker, StreamReassembler};
 use reidns_proto::crypto::{
-    aead_open, aead_seal, ct_eq, derive_session_keys, generate_x25519_keypair, sign_handshake,
-    ReplayWindow, SessionKeys,
+    ct_eq, derive_session_keys, derive_session_keys_v2, generate_x25519_keypair, sign_handshake,
+    sign_handshake_v2, verify_hello_psk_nonce, HandshakeParamsV2, ReplayWindow, SessionCipher,
 };
 use reidns_proto::fec::FecDecoder;
 use reidns_proto::frame::{
     decode_subframes, encode_data_header, encode_subframes, lz4_pack_stream_plaintext,
     parse_data_header, DataPlaintext, Hello, HelloAck, SubFrame, TargetAddr, FLAG_COMPRESS,
-    FLAG_EXT_WINDOW, FLAG_FEC, INNER_HDR_LEN, OUTER_DATA_HDR_LEN, PKT_CLOSE, PKT_DATA,
+    FLAG_CRYPTO_V2, FLAG_EXT_WINDOW, FLAG_FEC, FLAG_PSK, INNER_HDR_LEN, OUTER_DATA_HDR_LEN,
+    PKT_CLOSE, PKT_DATA,
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
@@ -263,7 +264,7 @@ enum OutboundBuild {
 
 pub struct Session {
     pub id: u32,
-    keys: SessionKeys,
+    cipher: SessionCipher,
     allow_compress: bool,
     allow_fec: bool,
     ext_window: bool,
@@ -285,9 +286,33 @@ impl Session {
         hello: &Hello,
         hello_raw: &[u8],
         identity: &SigningKey,
+        server_psk: Option<&[u8; 32]>,
         cfg: Arc<ServerConfig>,
         stats: Arc<ServerStats>,
     ) -> Option<Arc<Self>> {
+        // When server has a Pre-Shared Key configured, enforce Crypto v2 + constant-time Hello MAC
+        // BEFORE running X25519/Ed25519 or allocating any session state!
+        let want_v2 = (hello.flags & FLAG_CRYPTO_V2) != 0;
+        let client_psk_flag = (hello.flags & FLAG_PSK) != 0;
+        if let Some(psk) = server_psk {
+            if !want_v2 || !client_psk_flag {
+                return None;
+            }
+            if !verify_hello_psk_nonce(
+                psk,
+                hello.session_id,
+                &hello.client_ephem,
+                &hello.client_nonce,
+                hello.max_down,
+                hello.flags,
+            ) {
+                return None;
+            }
+        } else if client_psk_flag {
+            // Client expects a PSK that this server does not have configured: reject cleanly.
+            return None;
+        }
+
         let (server_secret, server_ephem) = generate_x25519_keypair();
         let mut server_nonce = [0u8; 8];
         OsRng.fill_bytes(&mut server_nonce);
@@ -312,39 +337,69 @@ impl Session {
         if ext_window {
             ack_flags |= FLAG_EXT_WINDOW;
         }
+        if want_v2 {
+            ack_flags |= FLAG_CRYPTO_V2;
+        }
+        if server_psk.is_some() {
+            ack_flags |= FLAG_PSK;
+        }
 
-        let keys = derive_session_keys(
-            &server_secret,
-            &hello.client_ephem,
-            hello.session_id,
-            &hello.client_ephem,
-            &server_ephem,
-            &hello.client_nonce,
-            &server_nonce,
-        )
-        .ok()?;
-        let signature = sign_handshake(
-            identity,
-            hello.session_id,
-            &hello.client_ephem,
-            &server_ephem,
-            &hello.client_nonce,
-            &server_nonce,
-        );
+        let ack_max_up: u16 = 140;
+        let ack_max_down: u16 = max_down as u16;
+        let (cipher, signature) = if want_v2 {
+            let server_pubkey = identity.verifying_key().to_bytes();
+            let params = HandshakeParamsV2 {
+                server_pubkey: &server_pubkey,
+                session_id: hello.session_id,
+                client_ephem: &hello.client_ephem,
+                server_ephem: &server_ephem,
+                client_nonce: &hello.client_nonce,
+                server_nonce: &server_nonce,
+                hello_max_down: hello.max_down,
+                hello_flags: hello.flags,
+                ack_max_up,
+                ack_max_down,
+                ack_flags,
+                psk: server_psk,
+            };
+            let keys_v2 = derive_session_keys_v2(&server_secret, &hello.client_ephem, &params).ok()?;
+            let sig = sign_handshake_v2(identity, &params);
+            (SessionCipher::from_v2(&keys_v2), sig)
+        } else {
+            let keys = derive_session_keys(
+                &server_secret,
+                &hello.client_ephem,
+                hello.session_id,
+                &hello.client_ephem,
+                &server_ephem,
+                &hello.client_nonce,
+                &server_nonce,
+            )
+            .ok()?;
+            let sig = sign_handshake(
+                identity,
+                hello.session_id,
+                &hello.client_ephem,
+                &server_ephem,
+                &hello.client_nonce,
+                &server_nonce,
+            );
+            (SessionCipher::from_v1(&keys), sig)
+        };
         let hello_hash = *blake3::hash(hello_raw).as_bytes();
         let cached_hello_ack = HelloAck {
             session_id: hello.session_id,
             server_ephem,
             server_nonce,
-            max_up: 140,
-            max_down: max_down as u16,
+            max_up: ack_max_up,
+            max_down: ack_max_down,
             flags: ack_flags,
             signature,
         };
 
         Some(Arc::new(Self {
             id: hello.session_id,
-            keys,
+            cipher,
             allow_compress,
             allow_fec,
             ext_window,
@@ -448,10 +503,13 @@ impl Session {
         let mut pkt_hash = [0u8; 16];
         pkt_hash.copy_from_slice(&full_hash.as_bytes()[..16]);
 
-        // Lock-free AEAD verification + LZ4 decompression + subframe decode across CPU cores!
+        // Lock-free cached AEAD verification (with v2 forward-secret epoch ratchet) + LZ4 decode!
         let ct = &pkt[OUTER_DATA_HDR_LEN..];
-        let pt_bytes =
-            aead_open(&self.keys.c2s, true, seq, &pkt[..OUTER_DATA_HDR_LEN], ct).map_err(|_| ())?;
+        let pt_bytes = self
+            .cipher
+            .c2s
+            .open_packet(seq, &pkt[..OUTER_DATA_HDR_LEN], ct)
+            .map_err(|_| ())?;
         let pt = DataPlaintext::decode(&pt_bytes).map_err(|_| ())?;
         let body_len = pt.body.len();
 
@@ -902,9 +960,17 @@ impl Session {
                 let mut precompressed_pt: Option<Vec<u8>> = None;
 
                 if can_send_data {
+                    // Reserve 10B ONLY when adaptive RS-FEC is active (`loss >= 2.5%` or mid-group)
+                    // so full bulk packets actually carry `FecTag` and recover drops in 0 RTT!
+                    let fec_reserve = if self.allow_fec {
+                        guard.send_arq.fec_reserve_bytes()
+                    } else {
+                        0
+                    };
+                    let data_limit = max_body.saturating_sub(fec_reserve);
                     let mut spins = guard.prio_ring.len() + guard.ready_ring.len();
                     let mut to_remove = Vec::new();
-                    while spins > 0 && used + 12 < max_body {
+                    while spins > 0 && used + 12 < data_limit {
                         spins -= 1;
                         let Some(stream_id) = guard.pop_next_stream() else {
                             break;
@@ -912,7 +978,7 @@ impl Session {
                         let mut reenqueue = false;
                         if let Some(st) = guard.streams.get_mut(&stream_id) {
                             if st.tx_rst_pending {
-                                if used + 3 <= max_body {
+                                if used + 3 <= data_limit {
                                     frames.push(SubFrame::StreamRst { stream_id });
                                     used += 3;
                                     st.tx_rst_pending = false;
@@ -921,8 +987,8 @@ impl Session {
                                 } else {
                                     reenqueue = true;
                                 }
-                            } else if !st.tx_buf.is_empty() && used + 9 < max_body {
-                                let budget = max_body - used - 9;
+                            } else if !st.tx_buf.is_empty() && used + 9 < data_limit {
+                                let budget = data_limit - used - 9;
                                 let quantum = if spins > 0 && budget > 1200 {
                                     budget.min(1024)
                                 } else {
@@ -1096,10 +1162,7 @@ impl Session {
             }
         };
 
-        let ct = aead_seal(&self.keys.s2c, false, seq, &hdr, &pt_wire).ok()?;
-        let mut out = Vec::with_capacity(hdr.len() + ct.len());
-        out.extend_from_slice(&hdr);
-        out.extend_from_slice(&ct);
+        let out = self.cipher.s2c.seal_packet(seq, &hdr, &pt_wire).ok()?;
 
         if let Some((cseq, chash)) = cache_key {
             let mut guard = self.lock_inner();

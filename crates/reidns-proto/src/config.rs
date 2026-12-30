@@ -10,6 +10,8 @@ pub struct ClientUri {
     pub carrier: Option<Carrier>,
     pub encoding: LabelEncoding,
     pub mode: String,
+    /// Optional 256-bit Pre-Shared Key (provides post-quantum confidentiality + probe auth).
+    pub psk: Option<[u8; 32]>,
 }
 
 impl ClientUri {
@@ -17,11 +19,17 @@ impl ClientUri {
         let pk = URL_SAFE_NO_PAD.encode(self.pubkey);
         let domains = self.domains.join(",");
         let carrier = self.carrier.map(Carrier::as_str).unwrap_or("auto");
-        format!(
-            "reidns://{pk}@{domains}?v=1&mode={}&carrier={carrier}&enc={}",
+        let ver = if self.psk.is_some() { 2 } else { 1 };
+        let mut s = format!(
+            "reidns://{pk}@{domains}?v={ver}&mode={}&carrier={carrier}&enc={}",
             self.mode,
             self.encoding.as_str()
-        )
+        );
+        if let Some(psk) = self.psk {
+            s.push_str("&psk=");
+            s.push_str(&URL_SAFE_NO_PAD.encode(psk));
+        }
+        s
     }
 
     pub fn parse(raw: &str) -> Result<Self> {
@@ -54,6 +62,7 @@ impl ClientUri {
         let mut carrier = None;
         let mut encoding = LabelEncoding::Base36;
         let mut mode = "speed".to_string();
+        let mut psk: Option<[u8; 32]> = None;
         for pair in query.split('&') {
             if pair.is_empty() {
                 continue;
@@ -66,6 +75,15 @@ impl ClientUri {
                             .ok_or(Error::InvalidUri("unknown encoding"))?;
                     }
                     "mode" => mode = v.to_ascii_lowercase(),
+                    "psk" if !v.is_empty() => {
+                        let decoded = URL_SAFE_NO_PAD
+                            .decode(v)
+                            .map_err(|_| Error::InvalidUri("invalid base64url psk"))?;
+                        let arr: [u8; 32] = decoded
+                            .try_into()
+                            .map_err(|_| Error::InvalidUri("psk must be 32 bytes"))?;
+                        psk = Some(arr);
+                    }
                     _ => {}
                 }
             }
@@ -76,6 +94,7 @@ impl ClientUri {
             carrier,
             encoding,
             mode,
+            psk,
         })
     }
 }
@@ -92,8 +111,17 @@ mod tests {
             carrier: Some(Carrier::Svcb),
             encoding: LabelEncoding::Base36,
             mode: "speed".into(),
+            psk: None,
         };
         let s = u.to_uri();
         assert_eq!(ClientUri::parse(&s).unwrap(), u);
+
+        let u_psk = ClientUri {
+            psk: Some([0xA5u8; 32]),
+            ..u
+        };
+        let s_psk = u_psk.to_uri();
+        assert!(s_psk.contains("&psk="));
+        assert_eq!(ClientUri::parse(&s_psk).unwrap(), u_psk);
     }
 }

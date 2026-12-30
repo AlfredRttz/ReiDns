@@ -1,10 +1,13 @@
 package io.reidns.client.data
 
 import android.content.Context
+import io.reidns.client.model.AppLanguage
 import io.reidns.client.model.AppSettings
 import io.reidns.client.model.DEFAULT_PUBLIC_RESOLVERS
 import io.reidns.client.model.ServerProfile
 import io.reidns.client.model.SplitMode
+import io.reidns.client.model.SubscriptionItem
+import io.reidns.client.model.TrafficProfileMode
 import io.reidns.client.model.TunnelMode
 import org.json.JSONArray
 import org.json.JSONObject
@@ -62,17 +65,23 @@ class PreferencesRepo(context: Context) {
                     val o = arr.getJSONObject(i)
                     val domArr = o.optJSONArray("domains") ?: JSONArray()
                     val domains = List(domArr.length()) { idx -> domArr.optString(idx) }.filter { it.isNotBlank() }
+                    val uri = o.getString("uri")
+                    val pskB64 = o.optString("pskB64", "")
+                    val hasPsk = o.optBoolean("hasPsk", pskB64.isNotBlank() || uri.contains("psk="))
                     add(
                         ServerProfile(
                             id = o.getString("id"),
                             name = o.optString("name", "ReiDns Server"),
-                            uri = o.getString("uri"),
+                            uri = uri,
                             domains = domains,
                             pubkeyB64 = o.optString("pubkeyB64", ""),
                             fingerprint = o.optString("fingerprint", ""),
                             carrier = o.optString("carrier", "auto"),
                             encoding = o.optString("encoding", "base36"),
-                            mode = o.optString("mode", "speed")
+                            mode = o.optString("mode", "speed"),
+                            hasPsk = hasPsk,
+                            pskB64 = pskB64,
+                            subscriptionId = o.optString("subscriptionId", "").takeIf { it.isNotBlank() }
                         )
                     )
                 }
@@ -94,10 +103,62 @@ class PreferencesRepo(context: Context) {
                     put("carrier", p.carrier)
                     put("encoding", p.encoding)
                     put("mode", p.mode)
+                    put("hasPsk", p.hasPsk)
+                    put("pskB64", p.pskB64)
+                    if (!p.subscriptionId.isNullOrBlank()) {
+                        put("subscriptionId", p.subscriptionId)
+                    }
                 }
             )
         }
         prefs.edit().putString("profiles", arr.toString()).apply()
+    }
+
+    fun loadSubscriptions(): List<SubscriptionItem> {
+        val raw = prefs.getString("subscriptions", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    val url = o.optString("url", "").trim()
+                    if (url.isBlank()) continue
+                    add(
+                        SubscriptionItem(
+                            id = o.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
+                            name = o.optString("name", "Subscription"),
+                            url = url,
+                            profileCount = o.optInt("profileCount", 0),
+                            lastUpdatedMs = o.optLong("lastUpdatedMs", 0L),
+                            lastError = o.optString("lastError", "")
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveSubscriptions(list: List<SubscriptionItem>) {
+        val arr = JSONArray()
+        for (sub in list) {
+            arr.put(
+                JSONObject().apply {
+                    put("id", sub.id)
+                    put("name", sub.name)
+                    put("url", sub.url)
+                    put("profileCount", sub.profileCount)
+                    put("lastUpdatedMs", sub.lastUpdatedMs)
+                    put("lastError", sub.lastError)
+                }
+            )
+        }
+        prefs.edit().putString("subscriptions", arr.toString()).apply()
+    }
+
+    fun loadLastUpdateCheckMs(): Long = prefs.getLong("last_update_check_ms", 0L)
+
+    fun saveLastUpdateCheckMs(ts: Long) {
+        prefs.edit().putLong("last_update_check_ms", ts).apply()
     }
 
     fun loadActiveProfileId(): String? = prefs.getString("active_profile_id", null)
@@ -140,7 +201,6 @@ class PreferencesRepo(context: Context) {
             val loaded = runCatching { parseResolverText(poolFile.readText()) }.getOrDefault(emptyList())
             if (loaded.isNotEmpty()) return loaded
         }
-        // Migrate legacy SharedPreferences list seamlessly if present.
         val legacy = prefs.getString("candidate_resolvers", null)
         if (legacy != null) {
             val list = runCatching {
@@ -185,24 +245,35 @@ class PreferencesRepo(context: Context) {
                     if (pkg.isNotBlank()) add(pkg)
                 }
             }
+            val savedPipe = o.optInt("pipeline", 256)
+            val savedEdns = o.optInt("ednsUdpSize", 1400)
             AppSettings(
                 tunnelMode = if (o.optString("tunnelMode") == "proxy") TunnelMode.PROXY else TunnelMode.VPN,
                 socksPort = o.optInt("socksPort", 10808).coerceIn(1024, 65535),
                 httpPort = o.optInt("httpPort", 10809).coerceIn(0, 65535),
                 carrierOverride = o.optString("carrierOverride", ""),
                 encodingOverride = o.optString("encodingOverride", ""),
-                modeOverride = "",
-                pipeline = 192,
-                idlePollMs = 450,
+                modeOverride = o.optString("modeOverride", ""),
+                trafficProfile = when (o.optString("trafficProfile")) {
+                    "balanced" -> TrafficProfileMode.BALANCED
+                    "low" -> TrafficProfileMode.LOW
+                    else -> TrafficProfileMode.TURBO
+                },
+                lowReductionPct = o.optInt("lowReductionPct", 35).coerceIn(10, 90),
+                // Automatically upgrade legacy v0.6/v0.7 192/1232 defaults to v0.8 Turbo 256/1400!
+                pipeline = if (savedPipe <= 192) 256 else savedPipe.coerceIn(16, 256),
+                idlePollMs = o.optInt("idlePollMs", 450).coerceIn(100, 5000),
                 enableFec = o.optBoolean("enableFec", true),
                 enableCompression = o.optBoolean("enableCompression", true),
                 tcpDns = o.optBoolean("tcpDns", false),
-                ednsUdpSize = 1232,
-                safeQname = 101,
-                maxQname = 253,
-                iranSafe = false,
+                ednsUdpSize = if (savedEdns <= 1232) 1400 else savedEdns.coerceIn(512, 4096),
+                safeQname = o.optInt("safeQname", 101).coerceIn(101, 253),
+                maxQname = o.optInt("maxQname", 253).coerceIn(101, 253),
+                iranSafe = o.optBoolean("iranSafe", false),
                 autoReconnect = o.optBoolean("autoReconnect", true),
                 autoDiscover = o.optBoolean("autoDiscover", true),
+                autoCheckUpdates = o.optBoolean("autoCheckUpdates", true),
+                language = if (o.optString("language") == "fa") AppLanguage.FA else AppLanguage.EN,
                 remoteDns = o.optString("remoteDns", "1.1.1.1:53"),
                 tunMtu = o.optInt("tunMtu", 1400).coerceIn(1200, 1500),
                 blockQuic = o.optBoolean("blockQuic", true),
@@ -227,6 +298,8 @@ class PreferencesRepo(context: Context) {
             put("carrierOverride", s.carrierOverride)
             put("encodingOverride", s.encodingOverride)
             put("modeOverride", s.modeOverride)
+            put("trafficProfile", s.trafficProfile.id)
+            put("lowReductionPct", s.lowReductionPct)
             put("pipeline", s.pipeline)
             put("idlePollMs", s.idlePollMs)
             put("enableFec", s.enableFec)
@@ -238,6 +311,8 @@ class PreferencesRepo(context: Context) {
             put("iranSafe", s.iranSafe)
             put("autoReconnect", s.autoReconnect)
             put("autoDiscover", s.autoDiscover)
+            put("autoCheckUpdates", s.autoCheckUpdates)
+            put("language", s.language.id)
             put("remoteDns", s.remoteDns)
             put("tunMtu", s.tunMtu)
             put("blockQuic", s.blockQuic)
@@ -263,19 +338,21 @@ class PreferencesRepo(context: Context) {
             put("candidate_resolvers", JSONArray(candidateResolvers))
             put("system_dns", JSONArray(systemDns))
             put("cached_resolvers", JSONArray(loadLastGoodResolvers()))
-            put("safe_qname", 101)
-            put("max_qname", 253)
-            put("iran_safe", false)
+            put("safe_qname", s.safeQname)
+            put("max_qname", s.maxQname)
+            put("iran_safe", s.iranSafe)
             put("auto_discover", s.autoDiscover)
             put("carrier", s.carrierOverride)
             put("encoding", s.encodingOverride)
-            put("mode", "")
-            put("pipeline", 192)
-            put("idle_poll_ms", 450)
+            put("mode", s.modeOverride)
+            put("traffic_profile", s.trafficProfile.id)
+            put("low_reduction_pct", s.lowReductionPct)
+            put("pipeline", s.pipeline)
+            put("idle_poll_ms", s.idlePollMs)
             put("enable_fec", s.enableFec)
             put("enable_compression", s.enableCompression)
             put("tcp_dns", s.tcpDns)
-            put("edns_udp_size", 1232)
+            put("edns_udp_size", s.ednsUdpSize)
             put("auto_reconnect", s.autoReconnect)
             put("socks_bind", "127.0.0.1:${s.socksPort}")
             put("http_bind", if (s.httpPort > 0) "127.0.0.1:${s.httpPort}" else "")
@@ -290,7 +367,7 @@ class PreferencesRepo(context: Context) {
     fun exportBackupJson(): String {
         return JSONObject().apply {
             put("app", "ReiDns")
-            put("version", 3)
+            put("version", 4)
             put("profiles", JSONArray(prefs.getString("profiles", "[]") ?: "[]"))
             put("active_profile_id", loadActiveProfileId() ?: "")
             put("active_resolvers", JSONArray(loadActiveResolvers()))
@@ -314,6 +391,7 @@ class PreferencesRepo(context: Context) {
                     if (uri.isBlank()) continue
                     val domArr = item.optJSONArray("domains") ?: JSONArray()
                     val domains = List(domArr.length()) { idx -> domArr.optString(idx) }.filter { it.isNotBlank() }
+                    val pskB64 = item.optString("pskB64", "")
                     add(
                         ServerProfile(
                             id = item.optString("id").ifBlank { java.util.UUID.randomUUID().toString() },
@@ -324,7 +402,9 @@ class PreferencesRepo(context: Context) {
                             fingerprint = item.optString("fingerprint", ""),
                             carrier = item.optString("carrier", "auto"),
                             encoding = item.optString("encoding", "base36"),
-                            mode = item.optString("mode", "speed")
+                            mode = item.optString("mode", "speed"),
+                            hasPsk = item.optBoolean("hasPsk", pskB64.isNotBlank() || uri.contains("psk=")),
+                            pskB64 = pskB64
                         )
                     )
                 }

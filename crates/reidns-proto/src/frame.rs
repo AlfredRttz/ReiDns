@@ -12,6 +12,11 @@ pub const FLAG_FEC: u8 = 0x02;
 /// Negotiates v0.6 extended transport: 256-packet ARQ window, 256-bit `AckExt` SACK,
 /// indexed `AAAA`/`A` chunks (immune to RRset shuffling), and FIFO held-poll semantics.
 pub const FLAG_EXT_WINDOW: u8 = 0x04;
+/// Negotiates v0.8 Crypto Suite v2: full-transcript Ed25519 signing (downgrade-proof),
+/// RFC 8446 per-direction 96-bit nonce salts, and 65,536-packet forward-secret BLAKE3 key ratcheting.
+pub const FLAG_CRYPTO_V2: u8 = 0x08;
+/// Indicates a 256-bit Pre-Shared Key is mixed into v2 KDF (128-bit PQ confidentiality + Hello MAC).
+pub const FLAG_PSK: u8 = 0x10;
 
 pub const OUTER_DATA_HDR_LEN: usize = 9;
 pub const INNER_HDR_LEN: usize = 15;
@@ -546,48 +551,66 @@ pub fn decode_subframes(mut b: &[u8]) -> Result<Vec<SubFrame>> {
     Ok(out)
 }
 
-/// Returns the wire length of `input` when compressed with `lz4_flex::compress_prepend_size`.
+std::thread_local! {
+    static LZ4_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<u8>)> =
+        std::cell::RefCell::new((Vec::with_capacity(24 * 1024), Vec::with_capacity(24 * 1024)));
+}
+
+/// Returns the wire length of `input` when compressed with `lz4_flex::compress_prepend_size`
+/// using a reusable thread-local scratch buffer (zero hot-path heap allocations!).
 #[inline]
 pub fn lz4_compressed_len(input: &[u8]) -> usize {
     let bound = lz4_flex::block::get_maximum_output_size(input.len());
-    let mut scratch = vec![0u8; bound];
-    lz4_flex::block::compress_into(input, &mut scratch)
-        .map(|n| n + 4)
-        .unwrap_or(usize::MAX)
+    LZ4_SCRATCH.with(|cell| {
+        let mut pair = cell.borrow_mut();
+        if pair.0.len() < bound {
+            pair.0.resize(bound, 0);
+        }
+        lz4_flex::block::compress_into(input, &mut pair.0[..bound])
+            .map(|n| n + 4)
+            .unwrap_or(usize::MAX)
+    })
 }
 
 /// Binary-searches the largest prefix length of `probe` (between `min_take` and `probe.len()`)
-/// whose LZ4 size-prepended output fits inside `max_compressed_len`, reusing a single scratch
-/// buffer (zero per-iteration heap allocations!).
+/// whose LZ4 size-prepended output fits inside `max_compressed_len`, reusing a thread-local
+/// scratch buffer (zero heap allocations!).
 pub fn lz4_max_pack_len(probe: &[u8], min_take: usize, max_compressed_len: usize) -> usize {
     if probe.len() <= min_take || max_compressed_len <= 4 {
         return probe.len().min(min_take);
     }
     let max_block = max_compressed_len - 4;
-    let mut scratch = vec![0u8; lz4_flex::block::get_maximum_output_size(probe.len())];
-    if lz4_flex::block::compress_into(probe, &mut scratch).is_ok_and(|n| n <= max_block) {
-        return probe.len();
-    }
-    let mut lo = min_take;
-    let mut hi = probe.len();
-    let mut best = min_take;
-    for _ in 0..7 {
-        if lo + 12 >= hi {
-            break;
+    let bound = lz4_flex::block::get_maximum_output_size(probe.len());
+    LZ4_SCRATCH.with(|cell| {
+        let mut pair = cell.borrow_mut();
+        if pair.0.len() < bound {
+            pair.0.resize(bound, 0);
         }
-        let mid = (lo + hi) / 2;
-        if lz4_flex::block::compress_into(&probe[..mid], &mut scratch).is_ok_and(|n| n <= max_block)
-        {
-            best = mid;
-            lo = mid;
-        } else {
-            hi = mid;
+        let scratch = &mut pair.0[..bound];
+        if lz4_flex::block::compress_into(probe, scratch).is_ok_and(|n| n <= max_block) {
+            return probe.len();
         }
-    }
-    best
+        let mut lo = min_take;
+        let mut hi = probe.len();
+        let mut best = min_take;
+        for _ in 0..7 {
+            if lo + 12 >= hi {
+                break;
+            }
+            let mid = (lo + hi) / 2;
+            if lz4_flex::block::compress_into(&probe[..mid], scratch).is_ok_and(|n| n <= max_block)
+            {
+                best = mid;
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        best
+    })
 }
 
-/// Single-pass LZ4 super-packer for a `StreamData` frame (with optional prepended `AckExt`):
+/// Single-pass zero-scratch-alloc LZ4 super-packer for a `StreamData` frame (with optional prepended `AckExt`):
 /// finds the largest slice `best_len` of `probe` (`min_take..=probe.len()`) whose FULL wire-encoded
 /// `DataPlaintext` fits in `max_pt_wire` AND returns `(best_len, precompressed_pt_wire)` directly so
 /// the caller NEVER runs LZ4 a second time!
@@ -607,65 +630,82 @@ pub fn lz4_pack_stream_plaintext(
     }
     let max_comp_body = max_pt_wire - INNER_HDR_LEN;
     let max_block = max_comp_body - 4;
+    let bound = lz4_flex::block::get_maximum_output_size(probe.len() + 40);
 
-    // Fast compressibility check on first 256..512 bytes (skips random/encrypted data in ~1us).
-    let sample_len = probe.len().min(384);
-    let mut scratch = vec![0u8; lz4_flex::block::get_maximum_output_size(probe.len() + 40)];
-    let sample_n = lz4_flex::block::compress_into(&probe[..sample_len], &mut scratch).ok()?;
-    if sample_n + 20 >= sample_len {
-        return None;
-    }
-
-    let mut wire_buf = Vec::with_capacity(40 + probe.len());
-    let try_pack = |take_len: usize, wire_buf: &mut Vec<u8>, scratch: &mut [u8]| -> Option<usize> {
-        wire_buf.clear();
-        if let Some(ext) = ack_ext {
-            ext.encode_into(wire_buf);
+    LZ4_SCRATCH.with(|cell| {
+        let mut pair = cell.borrow_mut();
+        let (scratch_vec, wire_buf) = &mut *pair;
+        if scratch_vec.len() < bound {
+            scratch_vec.resize(bound, 0);
         }
-        wire_buf.push(SUB_STREAM_DATA);
-        wire_buf.extend_from_slice(&stream_id.to_be_bytes());
-        wire_buf.extend_from_slice(&offset.to_be_bytes());
-        wire_buf.extend_from_slice(&(take_len as u16).to_be_bytes());
-        wire_buf.extend_from_slice(&probe[..take_len]);
-        let clen = lz4_flex::block::compress_into(wire_buf, scratch).ok()?;
-        (clen <= max_block && clen + 4 < wire_buf.len()).then_some(clen)
-    };
+        let scratch = &mut scratch_vec[..bound];
 
-    let (best_len, best_clen) = if let Some(clen) = try_pack(probe.len(), &mut wire_buf, &mut scratch) {
-        (probe.len(), clen)
-    } else {
-        let mut lo = min_take;
-        let mut hi = probe.len();
-        let mut best: Option<(usize, usize)> = None;
-        for _ in 0..7 {
-            if lo + 12 >= hi {
-                break;
-            }
-            let mid = (lo + hi) / 2;
-            if let Some(clen) = try_pack(mid, &mut wire_buf, &mut scratch) {
-                best = Some((mid, clen));
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let (bl, _) = best?;
-        if bl <= min_take {
+        // Fast compressibility check on first 256..384 bytes (skips random/encrypted data in ~1us).
+        let sample_len = probe.len().min(384);
+        let sample_n = lz4_flex::block::compress_into(&probe[..sample_len], scratch).ok()?;
+        if sample_n + 20 >= sample_len {
             return None;
         }
-        let clen = try_pack(bl, &mut wire_buf, &mut scratch)?;
-        (bl, clen)
-    };
 
-    let mut pt = Vec::with_capacity(INNER_HDR_LEN + 4 + best_clen);
-    pt.push(INNER_FLAG_LZ4);
-    pt.extend_from_slice(&ack_seq.to_be_bytes());
-    pt.extend_from_slice(&sack_bits.to_be_bytes());
-    pt.extend_from_slice(&rwnd.to_be_bytes());
-    pt.extend_from_slice(&(wire_buf.len() as u32).to_le_bytes());
-    pt.extend_from_slice(&scratch[..best_clen]);
-    debug_assert!(pt.len() <= max_pt_wire);
-    Some((best_len, pt))
+        let try_pack =
+            |take_len: usize, wire_buf: &mut Vec<u8>, scratch: &mut [u8]| -> Option<usize> {
+                wire_buf.clear();
+                if let Some(ext) = ack_ext {
+                    ext.encode_into(wire_buf);
+                }
+                wire_buf.push(SUB_STREAM_DATA);
+                wire_buf.extend_from_slice(&stream_id.to_be_bytes());
+                wire_buf.extend_from_slice(&offset.to_be_bytes());
+                wire_buf.extend_from_slice(&(take_len as u16).to_be_bytes());
+                wire_buf.extend_from_slice(&probe[..take_len]);
+                let clen = lz4_flex::block::compress_into(wire_buf, scratch).ok()?;
+                (clen <= max_block && clen + 4 < wire_buf.len()).then_some(clen)
+            };
+
+        let (best_len, best_clen) =
+            if let Some(clen) = try_pack(probe.len(), wire_buf, scratch) {
+                (probe.len(), clen)
+            } else {
+                let mut lo = min_take;
+                let mut hi = probe.len();
+                let mut best: Option<(usize, usize)> = None;
+                let mut last_packed_len = 0usize;
+                for _ in 0..7 {
+                    if lo + 12 >= hi {
+                        break;
+                    }
+                    let mid = (lo + hi) / 2;
+                    last_packed_len = mid;
+                    if let Some(clen) = try_pack(mid, wire_buf, scratch) {
+                        best = Some((mid, clen));
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                let (bl, bcl) = best?;
+                if bl <= min_take {
+                    return None;
+                }
+                // Only re-compress if the last binary-search step overwrote `scratch` with a miss.
+                let clen = if last_packed_len == bl {
+                    bcl
+                } else {
+                    try_pack(bl, wire_buf, scratch)?
+                };
+                (bl, clen)
+            };
+
+        let mut pt = Vec::with_capacity(INNER_HDR_LEN + 4 + best_clen);
+        pt.push(INNER_FLAG_LZ4);
+        pt.extend_from_slice(&ack_seq.to_be_bytes());
+        pt.extend_from_slice(&sack_bits.to_be_bytes());
+        pt.extend_from_slice(&rwnd.to_be_bytes());
+        pt.extend_from_slice(&(wire_buf.len() as u32).to_le_bytes());
+        pt.extend_from_slice(&scratch[..best_clen]);
+        debug_assert!(pt.len() <= max_pt_wire);
+        Some((best_len, pt))
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -680,21 +720,36 @@ pub struct DataPlaintext {
 
 impl DataPlaintext {
     pub fn encode(&self, allow_compress: bool) -> Vec<u8> {
-        let mut flags = 0u8;
+        if allow_compress && self.body.len() >= 64 {
+            let bound = lz4_flex::block::get_maximum_output_size(self.body.len());
+            let maybe = LZ4_SCRATCH.with(|cell| {
+                let mut pair = cell.borrow_mut();
+                if pair.0.len() < bound {
+                    pair.0.resize(bound, 0);
+                }
+                let clen = lz4_flex::block::compress_into(&self.body, &mut pair.0[..bound]).ok()?;
+                if clen + 4 < self.body.len() {
+                    let mut out = Vec::with_capacity(INNER_HDR_LEN + 4 + clen);
+                    out.push(INNER_FLAG_LZ4);
+                    out.extend_from_slice(&self.ack_seq.to_be_bytes());
+                    out.extend_from_slice(&self.sack_bits.to_be_bytes());
+                    out.extend_from_slice(&self.rwnd.to_be_bytes());
+                    out.extend_from_slice(&(self.body.len() as u32).to_le_bytes());
+                    out.extend_from_slice(&pair.0[..clen]);
+                    Some(out)
+                } else {
+                    None
+                }
+            });
+            if let Some(out) = maybe {
+                return out;
+            }
+        }
         let mut out = Vec::with_capacity(INNER_HDR_LEN + self.body.len());
         out.push(0);
         out.extend_from_slice(&self.ack_seq.to_be_bytes());
         out.extend_from_slice(&self.sack_bits.to_be_bytes());
         out.extend_from_slice(&self.rwnd.to_be_bytes());
-        if allow_compress && self.body.len() >= 64 {
-            let compressed = lz4_flex::compress_prepend_size(&self.body);
-            if compressed.len() < self.body.len() {
-                flags |= INNER_FLAG_LZ4;
-                out[0] = flags;
-                out.extend_from_slice(&compressed);
-                return out;
-            }
-        }
         out.extend_from_slice(&self.body);
         out
     }

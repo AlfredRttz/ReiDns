@@ -12,13 +12,13 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.HealthAndSafety
@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.reidns.client.model.LogItem
 import io.reidns.client.model.SelfTestReport
+import io.reidns.client.ui.UiStrings
 import io.reidns.client.ui.components.BentoCard
 import io.reidns.client.ui.components.SignalBadge
 import io.reidns.client.ui.theme.SignalColors
@@ -56,10 +57,12 @@ import java.util.Locale
 @Composable
 fun LogsScreen(
     logs: List<LogItem>,
+    strings: UiStrings,
     connected: Boolean,
     selfTest: SelfTestReport?,
     testingHealth: Boolean,
     onRunHealthCheck: () -> Unit,
+    onBuildDiagnostics: () -> String,
     onClear: () -> Unit
 ) {
     val ctx = LocalContext.current
@@ -107,8 +110,18 @@ fun LogsScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text("Diagnostics", fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
+            Text(strings.diagnosticsTitle, fontSize = 22.sp, fontWeight = FontWeight.Bold, color = SignalColors.TextPrimary)
             Row {
+                IconButton(onClick = {
+                    val share = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_SUBJECT, "ReiDns Diagnostics Bundle")
+                        putExtra(Intent.EXTRA_TEXT, onBuildDiagnostics())
+                    }
+                    ctx.startActivity(Intent.createChooser(share, "Export Sanitized Diagnostics"))
+                }) {
+                    Icon(Icons.Rounded.BugReport, contentDescription = "Diagnostics bundle", tint = SignalColors.Coffee, modifier = Modifier.size(19.dp))
+                }
                 IconButton(onClick = { copyText(ctx, "Logs", formatDump()) }) {
                     Icon(Icons.Rounded.ContentCopy, contentDescription = "Copy logs", tint = SignalColors.TextSecondary, modifier = Modifier.size(18.dp))
                 }

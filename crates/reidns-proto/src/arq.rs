@@ -130,6 +130,7 @@ pub struct SendTracker {
     pub in_flight: BTreeMap<u32, InFlight>,
     pub srtt: Duration,
     pub rttvar: Duration,
+    rtt_seeded: bool,
     pub loss_ewma: f32,
     pub max_in_flight: usize,
     fec_enabled: bool,
@@ -158,6 +159,7 @@ impl SendTracker {
             in_flight: BTreeMap::new(),
             srtt,
             rttvar,
+            rtt_seeded: false,
             loss_ewma: 0.0,
             max_in_flight: max_in_flight.max(8),
             fec_enabled,
@@ -199,25 +201,39 @@ impl SendTracker {
 
     pub fn rto(&self) -> Duration {
         let raw = self.srtt + self.rttvar.mul_f32(3.0);
-        raw.clamp(Duration::from_millis(80), Duration::from_millis(2200))
+        raw.clamp(Duration::from_millis(35), Duration::from_millis(2200))
     }
 
     /// RFC 8985 RACK reordering tolerance: wide enough to absorb parallel multi-resolver jitter
-    /// (`2.5 * rttvar`, min `25ms`) with zero spurious retransmits while still catching real drops
-    /// in ~1.3 RTT!
+    /// (`2.5 * rttvar`, proportional to link SRTT) with zero spurious retransmits while catching
+    /// real drops in ~1.25 RTT!
     #[inline]
     fn rack_reorder_window(&self) -> Duration {
+        let min_win = (self.srtt / 2).clamp(Duration::from_millis(6), Duration::from_millis(25));
         let max_win = self.srtt.max(Duration::from_millis(60));
-        self.rttvar
-            .mul_f32(2.5)
-            .clamp(Duration::from_millis(25), max_win)
+        self.rttvar.mul_f32(2.5).clamp(min_win, max_win)
     }
 
     /// RFC 8985 Tail-Loss Probe deadline for the last 1..4 unacked packets in a burst.
     #[inline]
     fn tlp_delay(&self) -> Duration {
         (self.srtt.mul_f32(1.5) + self.rttvar.mul_f32(2.0))
-            .clamp(Duration::from_millis(60), Duration::from_millis(380))
+            .clamp(Duration::from_millis(25), Duration::from_millis(360))
+    }
+
+    /// Bytes to reserve from full bulk `StreamData` packets when adaptive FEC is active (`loss >= 2.5%`
+    /// or mid-group), so full-MTU packets actually carry `FecTag` and recover drops in 0 RTT!
+    /// Returns `0` on clean links (`loss < 2.5%`) for zero overhead.
+    #[inline]
+    pub fn fec_reserve_bytes(&self) -> usize {
+        if !self.fec_enabled {
+            return 0;
+        }
+        if !self.fec_block.is_empty() || self.loss_ewma >= 0.025 {
+            10
+        } else {
+            0
+        }
     }
 
     /// Immediately flags `seq` as lost when its underlying DNS query timed out or failed on a resolver.
@@ -320,7 +336,9 @@ impl SendTracker {
                         got_sample = true;
                     }
                 }
-                self.loss_ewma *= 0.92;
+                // Gentle decay (0.97) keeps adaptive Cauchy FEC steadily engaged on 3-10% lossy ISP
+                // paths while still decaying cleanly below 2.5% within ~40 packets on clean links.
+                self.loss_ewma *= 0.97;
             }
         }
         freed
@@ -330,14 +348,20 @@ impl SendTracker {
         if sample.is_zero() {
             return;
         }
-        let s = sample.as_secs_f32();
+        let s = sample.as_secs_f32().clamp(0.002, 2.5);
+        if !self.rtt_seeded {
+            self.rtt_seeded = true;
+            self.srtt = Duration::from_secs_f32(s);
+            self.rttvar = Duration::from_secs_f32((s * 0.35).clamp(0.004, 0.5));
+            return;
+        }
         let sr = self.srtt.as_secs_f32();
         let vr = self.rttvar.as_secs_f32();
         let diff = (sr - s).abs();
         let new_vr = 0.75 * vr + 0.25 * diff;
         let new_sr = 0.875 * sr + 0.125 * s;
-        self.srtt = Duration::from_secs_f32(new_sr.clamp(0.005, 2.5));
-        self.rttvar = Duration::from_secs_f32(new_vr.clamp(0.005, 1.0));
+        self.srtt = Duration::from_secs_f32(new_sr.clamp(0.002, 2.5));
+        self.rttvar = Duration::from_secs_f32(new_vr.clamp(0.003, 1.0));
     }
 
     #[inline]
@@ -401,7 +425,7 @@ impl SendTracker {
             pkt.sent_at = now;
             pkt.retries += 1;
             self.retransmits += 1;
-            self.loss_ewma = (self.loss_ewma * 0.94 + 0.06).min(0.6);
+            self.loss_ewma = (self.loss_ewma * 0.95 + 0.05).min(0.6);
             return Some(pkt);
         }
         if let Some(mut chunks) = split_subframes_for_mtu(&pkt.body, max_body) {
@@ -426,7 +450,7 @@ impl SendTracker {
                 pkt.sent_at = now;
                 pkt.retries += 1;
                 self.retransmits += 1;
-                self.loss_ewma = (self.loss_ewma * 0.94 + 0.06).min(0.6);
+                self.loss_ewma = (self.loss_ewma * 0.95 + 0.05).min(0.6);
                 return Some(pkt);
             }
             // Packet only contained metadata (FecTag/AckExt) — safe to drop cleanly.
