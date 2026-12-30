@@ -53,6 +53,7 @@
 - **`crates/reidns-client`** — Cross-platform Rust client (`libreidns.so` JNI + `reidns-client` CLI binary, SOCKS5/HTTP proxies, `smoltcp` TUN, native Resolver Lab).
 - **`crates/reidns-bench`** — End-to-end echo, packet-loss, and byte-integrity benchmark suite.
 - **`android/`** — Original Kotlin + Jetpack Compose Android client (`io.reidns.client`).
+- **`crates/reidns-desktop`** — Native Rust Desktop GUI client for **Windows & Linux** (`eframe`/`egui`), matching the Android Espresso UI, Persian RTL + Vazirmatn font, Profiles/QR/Subscriptions, Resolver Lab, Settings, OTA update check, and Logs.
 
 ---
 
@@ -91,8 +92,9 @@ cargo check -p reidns-client --lib --features android
 
 GitHub Actions automatically builds and publishes:
 - Android APKs: `ReiDns-arm64-v8a.apk`, `ReiDns-armeabi-v7a.apk`, `ReiDns-universal.apk`
-- Linux static musl: `reidns-server`, `reidns-client`, `reidns-bench` (`x86_64` & `aarch64`)
-- Windows static CRT: `reidns-client-windows-x86_64.exe`
+- Desktop GUI (Windows & Linux): `reidns-desktop-windows-x86_64.exe`, `reidns-desktop-linux-x86_64`, `reidns-desktop-linux-x86_64.tar.gz`, `reidns-desktop_0.1.0_amd64.deb`
+- Linux static musl CLI/Server: `reidns-server`, `reidns-client`, `reidns-bench` (`x86_64` & `aarch64`)
+- Windows static CRT CLI: `reidns-client-windows-x86_64.exe`
 - `SHA256SUMS.txt`
 
 ## Author & License
