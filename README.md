@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/reidns-logo.png" alt="ReiDns Logo" width="340" />
+  <img src="assets/reidns-logo-v2.png" alt="ReiDns Logo" width="340" />
 </p>
 
 <h1 align="center">ReiDns</h1>
